@@ -11,6 +11,7 @@
 #define WA_GUEST_STACK_SIZE 0x00400000u
 
 void wa_log(const char *fmt, ...);
+void wa_side_path(char *out, size_t n, const char *name);
 
 /* main.c: full path of the user's WA.exe (what the game must see as its own path). */
 extern char g_wa_exe_path[260];

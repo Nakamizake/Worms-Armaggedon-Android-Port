@@ -34,5 +34,21 @@
  {
   "start": "0x005CF232",
   "note": "starts with an exception-frame prolog call"
+ },
+ {
+  "start": "0x005E9DDD",
+  "note": "math dispatch table at 0x006AFB7A"
+ },
+ {
+  "start": "0x005E9DE2",
+  "note": "math dispatch table at 0x006AFB7A"
+ },
+ {
+  "start": "0x00606FA1",
+  "note": "math dispatch table at 0x006AFB7A"
+ },
+ {
+  "start": "0x006070E1",
+  "note": "math dispatch table at 0x006AFB7A"
  }
 ]

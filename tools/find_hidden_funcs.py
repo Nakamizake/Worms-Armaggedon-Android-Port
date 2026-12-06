@@ -28,6 +28,10 @@ OUT = ROOT / "config" / "seed_hidden.json"
 BASE = 0x400000
 EH_PROLOG3 = {0x5D957A, 0x5D95AD, 0x5D95E3}
 SEH_PROLOG = {0x5D91EC, 0x5D96FC, 0x5D99AC}
+# CRT x87 math dispatchers: `mov edx, offset table; call _trandispN`, then
+# `jmp [edx + 0x10 + class]` into small fragments per operand class (zero,
+# infinity, NaN...). One-operand tables have 4 entries, two-operand ones 16.
+TRANDISP = {0x5E9CD0: 4, 0x5E9D37: 16}
 
 
 def sections(data):
@@ -125,6 +129,32 @@ def main():
             ok = boundary(p) if op == 0x68 else prologue(p)
             if t_va <= p < t_end and p not in known and ok:
                 found.setdefault(p, f"immediate at 0x{t_va + i:08X}")
+
+    # 4. CRT math dispatch tables (unaligned records in .data/.rdata).
+    def data_dword(va):
+        for s_va, s_vsize, s_off, s_raw in secs.values():
+            if s_va <= va and va + 4 <= s_va + min(s_vsize, s_raw):
+                return struct.unpack_from("<I", data, s_off + va - s_va)[0]
+        return None
+
+    #    The table reaches edx one level up (_CIexp: mov edx, offset table;
+    #    then the shared body calls _trandispN), so take every `mov edx, imm32`
+    #    whose record holds at least 4 consecutive code pointers at +0x10.
+    for i in range(len(text) - 5):
+        if text[i] != 0xBA:                                         # mov edx, imm32
+            continue
+        table = struct.unpack_from("<I", text, i + 1)[0]
+        if t_va <= table < t_end:
+            continue
+        ptrs = []
+        for k in range(max(TRANDISP.values())):
+            p = data_dword(table + 0x10 + 4 * k)
+            if p is None or not (t_va <= p < t_end):
+                break
+            ptrs.append(p)
+        if len(ptrs) in TRANDISP.values() or len(ptrs) >= 4:
+            for p in ptrs:
+                found.setdefault(p, f"math dispatch table at 0x{table:08X}")
 
     missing = {va: why for va, why in found.items() if va not in known}
     seeds = [{"start": f"0x{va:08X}", "note": why} for va, why in sorted(missing.items())]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot the recompiled game for N seconds and stop it.
-# Usage: tools/run.sh <secs> <tag>     -> log in local/<tag>_err.txt
+# Usage: tools/run.sh <secs> <tag> [game args...]   -> log in local/<tag>_err.txt
 # Stops only the instance this script started (by its Windows PID), never
 # other wa_recomp.exe or WA.exe processes. Don't edit this file while it runs.
 set -u
@@ -10,7 +10,8 @@ TAG="${2:-run}"
 LOG="$ROOT/local/${TAG}_err.txt"
 EXE="$ROOT/build32/wa_recomp.exe"
 
-"$EXE" > "$ROOT/local/${TAG}_out.txt" 2> "$LOG" &
+shift 2 || true
+"$EXE" "$@" > "$ROOT/local/${TAG}_out.txt" 2> "$LOG" &
 BPID=$!
 WPID=$(cat /proc/$BPID/winpid 2>/dev/null || echo "")
 echo "started $TAG (winpid $WPID), $SECS s"

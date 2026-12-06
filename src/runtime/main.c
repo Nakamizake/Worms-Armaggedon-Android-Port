@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "recomp_types.h"
 #include "wa_runtime.h"
@@ -23,13 +24,41 @@ extern void xbe_entry_point(void);
 
 char g_wa_exe_path[MAX_PATH];
 
+/* Path next to wa_recomp.exe (the build folder), for the log and crash dumps. */
+void wa_side_path(char *out, size_t n, const char *name)
+{
+    char *slash;
+    GetModuleFileNameA(NULL, out, (DWORD)n);
+    slash = strrchr(out, '\\');
+    if (slash && (size_t)(slash + 1 - out) + strlen(name) < n) strcpy(slash + 1, name);
+    else lstrcpynA(out, name, (int)n);
+}
+
+/* The log goes to stderr and to wa_log.txt (the previous run's is kept as
+ * wa_log.prev.txt): when the game dies, its console window closes with it. */
 void wa_log(const char *fmt, ...)
 {
+    static FILE *f;
+    static int tried;
     va_list ap;
+    if (!tried) {
+        char path[MAX_PATH], prev[MAX_PATH];
+        tried = 1;
+        wa_side_path(path, sizeof(path), "wa_log.txt");
+        wa_side_path(prev, sizeof(prev), "wa_log.prev.txt");
+        MoveFileExA(path, prev, MOVEFILE_REPLACE_EXISTING);
+        f = fopen(path, "w");
+    }
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fflush(stderr);
+    if (f) {
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fflush(f);
+    }
 }
 
 static void die(const char *what)
