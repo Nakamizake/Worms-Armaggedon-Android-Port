@@ -4,6 +4,7 @@
  * Registers are thread-local: every host thread that runs guest code has its
  * own register file, as every Win32 thread has its own CPU context.
  */
+#include <windows.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,10 +50,20 @@ int32_t g_xbox_guest_cpu_preempt = 0;
 void xbox_GuestCpuPreempt(uint32_t va) { (void)va; }
 
 /* ---- CPU instructions with no portable C form ---- */
+/* The guest sees no SSE2. WA.exe's CRT (MSVC 8, sub_005EC81D) tests CPUID.1:EDX
+ * bit 26 to pick SSE2 versions of memset/memcpy and its math library (pow,
+ * exp, log...), which use packed-double and integer SSE2 forms the lifter does
+ * not translate. Without the bit it takes the x87 paths, which it does.
+ * Cross-play note: the original on a modern PC takes the SSE2 math paths; if
+ * game logic depends on those functions, results may differ in the last bits. */
 void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     int r[4];
     __cpuidex(r, (int)leaf, (int)subleaf);
+    if (leaf == 1) {
+        r[3] &= ~(1 << 26);                                   /* EDX.SSE2 */
+        r[2] &= ~((1 << 0) | (1 << 9) | (1 << 19) | (1 << 20)); /* ECX.SSE3/SSSE3/SSE4.1/4.2 */
+    }
     memcpy(out, r, sizeof(r));
 }
 
@@ -126,8 +137,15 @@ void recomp_icall_not_code_log(uint32_t va)
 void recomp_icall_fail_log(uint32_t va)
 {
     unsigned k;
-    wa_log("[ICALL] unresolved target 0x%08X (esp %08X); recent:", va, g_esp);
+    wa_log("[ICALL] unresolved target 0x%08X (esp %08X, return to %08X); recent:", va, g_esp,
+           g_esp ? MEM32(g_esp) : 0);
     for (k = 0; k < ICALL_TRACE_SIZE; k++)
         wa_log(" %08X", g_icall_trace[(g_icall_trace_idx + k) & (ICALL_TRACE_SIZE - 1)]);
     wa_log("\n");
+    if (!IsBadReadPtr((const void *)(uintptr_t)va, 16)) {
+        const uint8_t *b = (const uint8_t *)(uintptr_t)va;
+        wa_log("  target bytes:");
+        for (k = 0; k < 16; k++) wa_log(" %02X", b[k]);
+        wa_log("\n");
+    }
 }

@@ -1,0 +1,178 @@
+diff --git a/tools/disasm/config.py b/tools/disasm/config.py
+index 07f74bb..432d028 100644
+--- a/tools/disasm/config.py
++++ b/tools/disasm/config.py
+@@ -120,7 +120,7 @@ def configure_from_xbe(xbe_path):
+ 
+ # x86 control flow instructions (mnemonic sets)
+ CALL_MNEMONICS = {"call"}
+-RET_MNEMONICS = {"ret", "retn", "retf"}
++RET_MNEMONICS = {"ret", "retn", "retf", "rep ret", "repz ret", "repe ret", "bnd ret"}
+ JMP_MNEMONICS = {"jmp"}
+ COND_JMP_MNEMONICS = {
+     "jo", "jno", "jb", "jnb", "jnae", "jae", "jc", "jnc",
+diff --git a/tools/disasm/engine.py b/tools/disasm/engine.py
+index c4cb786..ff5adaf 100644
+--- a/tools/disasm/engine.py
++++ b/tools/disasm/engine.py
+@@ -31,6 +31,15 @@ class Instruction:
+     op_str: str
+     bytes_hex: str
+ 
++    def __post_init__(self):
++        # `rep ret` / `repz ret` (F3 C3) is the AMD branch-predictor idiom MSVC
++        # emits in __security_check_cookie and other leaf returns; `bnd ret` is
++        # the MPX form. All are a plain ret. Left as-is they were lifted as
++        # "unimplemented" with no return, so the function fell through into
++        # whatever followed it.
++        if self.mnemonic in ("rep ret", "repz ret", "repe ret", "bnd ret"):
++            self.mnemonic = "ret"
++
+     # Classification
+     is_call: bool = False
+     is_ret: bool = False
+diff --git a/tools/recomp/disasm.py b/tools/recomp/disasm.py
+index 7576a31..ae5cc95 100644
+--- a/tools/recomp/disasm.py
++++ b/tools/recomp/disasm.py
+@@ -32,6 +32,15 @@ class Instruction:
+     bytes_hex: str
+     groups: tuple = ()
+ 
++    def __post_init__(self):
++        # `rep ret` / `repz ret` (F3 C3) is the AMD branch-predictor idiom MSVC
++        # emits in __security_check_cookie and other leaf returns; `bnd ret` is
++        # the MPX form. All are a plain ret. Left as-is they were lifted as
++        # "unimplemented" with no return, so the function fell through into
++        # whatever followed it.
++        if self.mnemonic in ("rep ret", "repz ret", "repe ret", "bnd ret"):
++            self.mnemonic = "ret"
++
+     # Operand details (populated from Capstone)
+     operands: list = field(default_factory=list)
+ 
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index b2ce8f7..df29802 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -1271,9 +1271,21 @@ def try_match_cmp_jcc(insns, idx, lifter=None):
+ # stack back to the caller's. In DDS9 that corrupted esi across the very first
+ # static initialiser, and _initterm walked the rest of its table out of the
+ # guest stack, calling whatever return addresses it found there.
+-_SEH_PROLOG_MARKERS = (b"\x64\xa1\x00\x00\x00\x00",)
+-_SEH_PROLOG_LEA_ALTS = (b"\x8d\x6c\x24\x10", b"\x8d\x6c\x24\x0c")
+-_SEH_EPILOG_MARKERS = (b"\x64\x89\x0d\x00\x00\x00\x00", b"\xc9\x51\xc3")
++# VC8+ also links __SEH_prolog4 / __SEH_epilog4 (security-cookie frames), which
++# read the old chain with `push fs:[0]` (64 FF 35 00 00 00 00) instead of
++# `mov eax, fs:[0]`, and end the epilog with `mov esp, ebp; pop ebp; push ecx;
++# ret` (8B E5 5D 51 C3) instead of `leave; push ecx; ret`. Worms Armageddon
++# 3.8.1 links both generations, so prologs and epilogs are sets.
++_SEH_PROLOG_MARKER_ALTS = (b"\x64\xa1\x00\x00\x00\x00", b"\x64\xff\x35\x00\x00\x00\x00")
++# The C++ EH family (__EH_prolog3, _catch, _GS in VC8) builds the frame in eax
++# and hands it over with `mov [eax], ebp; mov ebp, eax` (89 28 8B E8) instead of
++# `lea ebp, [esp+N]`. Missing it left every MFC function using them with its
++# caller's ebp: WA.exe 3.8.1 then called a stack argument read through the
++# wrong frame (0x005CD5B0, `call [ebp+8]`).
++_SEH_PROLOG_LEA_ALTS = (b"\x8d\x6c\x24\x10", b"\x8d\x6c\x24\x0c",
++                        b"\x89\x28\x8b\xe8")
++_SEH_EPILOG_MARKERS = (b"\x64\x89\x0d\x00\x00\x00\x00",)
++_SEH_EPILOG_TAIL_ALTS = (b"\xc9\x51\xc3", b"\x8b\xe5\x5d\x51\xc3")
+ 
+ # Both are tiny; a large match is something else that happens to touch fs:[0].
+ _SEH_PROLOG_MAX_SIZE = 128
+@@ -1305,7 +1317,7 @@ def detect_seh_helpers(func_db, xbe_data, verbose=False):
+     from .config import va_to_file_offset
+ 
+     prologs = []
+-    epilog = None
++    epilogs = []
+ 
+     def _size_of(info):
+         # "end" is a hex string in functions.json but BatchTranslator rewrites
+@@ -1336,12 +1348,13 @@ def detect_seh_helpers(func_db, xbe_data, verbose=False):
+         body = xbe_data[offset:offset + size]
+ 
+         if (size <= _SEH_PROLOG_MAX_SIZE
+-                and all(m in body for m in _SEH_PROLOG_MARKERS)
++                and any(m in body for m in _SEH_PROLOG_MARKER_ALTS)
+                 and any(m in body for m in _SEH_PROLOG_LEA_ALTS)):
+             prologs.append(addr)
+-        elif (epilog is None and size <= _SEH_EPILOG_MAX_SIZE
+-                and all(m in body for m in _SEH_EPILOG_MARKERS)):
+-            epilog = addr
++        elif (size <= _SEH_EPILOG_MAX_SIZE
++                and all(m in body for m in _SEH_EPILOG_MARKERS)
++                and any(m in body for m in _SEH_EPILOG_TAIL_ALTS)):
++            epilogs.append(addr)
+ 
+     # No early exit once one of each is in hand: the whole point is to find
+     # every prolog, and a second one can sit anywhere in the address space.
+@@ -1350,9 +1363,12 @@ def detect_seh_helpers(func_db, xbe_data, verbose=False):
+         import sys
+         fmt = lambda a: f"0x{a:08X}" if a else "not found"
+         names = ", ".join(fmt(a) for a in prologs) if prologs else "not found"
++        enames = ", ".join(fmt(a) for a in epilogs) if epilogs else "not found"
+         print(f"  SEH helpers: __SEH_prolog {names}, "
+-              f"__SEH_epilog {fmt(epilog)}", file=sys.stderr)
++              f"__SEH_epilog {enames}", file=sys.stderr)
+ 
++    # One epilog stays a scalar (the historical shape); several are a tuple.
++    epilog = None if not epilogs else epilogs[0] if len(epilogs) == 1 else tuple(epilogs)
+     return tuple(prologs), epilog
+ 
+ 
+@@ -1493,11 +1509,11 @@ class Lifter:
+         # command-line override keep working.
+         self.SEH_PROLOGS = frozenset(_as_addr_set(seh_prolog))
+         self.SEH_PROLOG = min(self.SEH_PROLOGS) if self.SEH_PROLOGS else None
+-        self.SEH_EPILOG = seh_epilog
++        seh_epilogs = frozenset(_as_addr_set(seh_epilog))
++        self.SEH_EPILOG = min(seh_epilogs) if seh_epilogs else None
+         # Every address whose call means "the frame pointer changed underneath
+-        # this function": all the prologs, plus the epilog.
+-        self.SEH_HELPERS = self.SEH_PROLOGS | (
+-            {seh_epilog} if seh_epilog is not None else set())
++        # this function": all the prologs, plus the epilogs.
++        self.SEH_HELPERS = self.SEH_PROLOGS | seh_epilogs
+         self.SETJMP_FN = setjmp_fn
+         self.LONGJMP_FN = longjmp_fn
+         self.jump_table_targets = {}
+@@ -1778,6 +1794,11 @@ class Lifter:
+         # of them in its texture upload path.
+         if m in ("movntps", "movntpd", "movntdq"):
+             m = "movaps"
++        # SSE2 integer moves are the same 16-byte copy as movaps/movups.
++        if m == "movdqa":
++            m = "movaps"
++        elif m == "movdqu":
++            m = "movups"
+ 
+         # ── MMX ──
+         # Dispatched on the operands rather than the mnemonic, because the
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 87cb3b8..81bad95 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -3047,7 +3047,8 @@ class FunctionTranslator:
+         # hardcoded to one game's CRT here, so for every other title the forcing
+         # silently never fired and the generated C failed to compile with
+         # "'ebp': undeclared identifier".
+-        seh_funcs = _seh_prologs_of(self.lifter)
++        seh_funcs = _seh_prologs_of(self.lifter) | frozenset(
++            getattr(self.lifter, "SEH_HELPERS", frozenset()))
+         epilog = getattr(self.lifter, "SEH_EPILOG", None)
+         if epilog is not None:
+             seh_funcs = seh_funcs | {epilog}
+@@ -3680,9 +3681,9 @@ class BatchTranslator:
+         seh_prologs = frozenset(seh_prologs)
+         self.translator.lifter.SEH_PROLOGS = seh_prologs
+         self.translator.lifter.SEH_PROLOG = min(seh_prologs) if seh_prologs else None
+-        self.translator.lifter.SEH_EPILOG = seh_epilog
+-        self.translator.lifter.SEH_HELPERS = seh_prologs | (
+-            {seh_epilog} if seh_epilog is not None else set())
++        seh_epilogs = frozenset(_as_addr_set(seh_epilog))
++        self.translator.lifter.SEH_EPILOG = min(seh_epilogs) if seh_epilogs else None
++        self.translator.lifter.SEH_HELPERS = seh_prologs | seh_epilogs
+         self.translator.lifter.SETJMP_FN = setjmp_fn
+         self.translator.lifter.LONGJMP_FN = longjmp_fn
+         if not coalesce_json_paths:

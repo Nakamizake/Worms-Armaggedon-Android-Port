@@ -33,14 +33,37 @@ static HMODULE WINAPI hk_GetModuleHandleW(LPCWSTR name)
     return name ? GetModuleHandleW(name) : (HMODULE)(uintptr_t)WA_IMAGE_BASE;
 }
 
+/* The module at 0x400000 is the stub exe (wa_recomp.exe) carrying WA.exe's
+ * image; the game must see the real WA.exe path to find its data. */
+static int is_wa_module(HMODULE m)
+{
+    return !m || (uintptr_t)m == WA_IMAGE_BASE;
+}
+
 static DWORD WINAPI hk_GetModuleFileNameA(HMODULE m, LPSTR buf, DWORD n)
 {
-    return GetModuleFileNameA(m ? m : (HMODULE)(uintptr_t)WA_IMAGE_BASE, buf, n);
+    size_t len;
+    if (!is_wa_module(m)) return GetModuleFileNameA(m, buf, n);
+    len = strlen(g_wa_exe_path);
+    if (!n) return 0;
+    if (len >= n) {
+        memcpy(buf, g_wa_exe_path, n - 1);
+        buf[n - 1] = 0;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return n;
+    }
+    memcpy(buf, g_wa_exe_path, len + 1);
+    return (DWORD)len;
 }
 
 static DWORD WINAPI hk_GetModuleFileNameW(HMODULE m, LPWSTR buf, DWORD n)
 {
-    return GetModuleFileNameW(m ? m : (HMODULE)(uintptr_t)WA_IMAGE_BASE, buf, n);
+    int len;
+    if (!is_wa_module(m)) return GetModuleFileNameW(m, buf, n);
+    if (!n) return 0;
+    len = MultiByteToWideChar(CP_ACP, 0, g_wa_exe_path, -1, buf, (int)n);
+    if (!len) { buf[n - 1] = 0; SetLastError(ERROR_INSUFFICIENT_BUFFER); return n; }
+    return (DWORD)(len - 1);
 }
 
 /* WormKit modules (wk*.dll) patch WA.exe's machine code in memory. That code
@@ -51,6 +74,24 @@ static int is_wormkit(const char *path)
     for (p = path; *p; p++)
         if (*p == '\\' || *p == '/') base = p + 1;
     return tolower((unsigned char)base[0]) == 'w' && tolower((unsigned char)base[1]) == 'k';
+}
+
+/* With the user's Options\LoadWormKitModules = 1 the game tries every wk*.dll
+ * and shows a warning box for each refused one; read the option as 0 here
+ * (the registry itself is not touched). */
+static LONG WINAPI hk_RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved,
+                                       LPDWORD type, LPBYTE data, LPDWORD size)
+{
+    if (name && !_stricmp(name, "LoadWormKitModules")) {
+        if (type) *type = REG_DWORD;
+        if (data) {
+            if (!size || *size < 4) { if (size) *size = 4; return ERROR_MORE_DATA; }
+            *(DWORD *)data = 0;
+        }
+        if (size) *size = 4;
+        return ERROR_SUCCESS;
+    }
+    return RegQueryValueExA(key, name, reserved, type, data, size);
 }
 
 static HMODULE WINAPI hk_LoadLibraryA(LPCSTR name)
@@ -73,7 +114,43 @@ static HMODULE WINAPI hk_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
     return LoadLibraryExA(name, f, flags);
 }
 
+/* The Steam build loads steam_api.dll itself and calls
+ * SteamAPI_RestartAppIfNecessary(217200). Started outside Steam, that asks
+ * Steam to launch the original WA.exe and tells the caller to quit (boot 11
+ * "exited cleanly" while Steam opened the real game). Answer "no restart". */
+#define WA_STEAM_APP_ID "217200"
+
+static int __cdecl hk_SteamAPI_RestartAppIfNecessary(uint32_t app_id)
+{
+    wa_log("[HOOK] SteamAPI_RestartAppIfNecessary(%u) -> false\n", app_id);
+    return 0;
+}
+
+static FARPROC WINAPI hk_GetProcAddress(HMODULE m, LPCSTR name)
+{
+    if ((uintptr_t)name > 0xFFFF && !strcmp(name, "SteamAPI_RestartAppIfNecessary"))
+        return (FARPROC)hk_SteamAPI_RestartAppIfNecessary;
+    return GetProcAddress(m, name);
+}
+
+/* A guest thread's stack holds the guest stack (WA_GUEST_STACK_SIZE) and the
+ * host frames below it (native_call.c), so every thread the game creates gets
+ * a large reservation; pages are committed only as they are used. */
+#define WA_THREAD_STACK_RESERVE 0x00800000u
+
+static HANDLE WINAPI hk_CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T size,
+                                     LPTHREAD_START_ROUTINE start, LPVOID param,
+                                     DWORD flags, LPDWORD tid)
+{
+    (void)size;
+    return CreateThread(sa, WA_THREAD_STACK_RESERVE, start, param,
+                        flags | STACK_SIZE_PARAM_IS_A_RESERVATION, tid);
+}
+
 static const struct { const char *dll, *fn; void *hook; } g_hooks[] = {
+    { "KERNEL32.dll", "GetProcAddress", (void *)hk_GetProcAddress },
+    { "KERNEL32.dll", "CreateThread", (void *)hk_CreateThread },
+    { "ADVAPI32.dll", "RegQueryValueExA", (void *)hk_RegQueryValueExA },
     { "KERNEL32.dll", "GetModuleHandleA", (void *)hk_GetModuleHandleA },
     { "KERNEL32.dll", "GetModuleHandleW", (void *)hk_GetModuleHandleW },
     { "KERNEL32.dll", "GetModuleFileNameA", (void *)hk_GetModuleFileNameA },
@@ -106,6 +183,10 @@ int wa_install_hooks(void)
 {
     size_t i;
     int n = 0;
+    /* What Steam sets for a game it launches; SteamAPI_Init reads the app id
+     * from it when there is no steam_appid.txt. */
+    SetEnvironmentVariableA("SteamAppId", WA_STEAM_APP_ID);
+    SetEnvironmentVariableA("SteamGameId", WA_STEAM_APP_ID);
     for (i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
         uint32_t *slot = iat_slot(g_hooks[i].dll, g_hooks[i].fn);
         DWORD old;

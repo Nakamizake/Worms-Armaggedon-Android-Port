@@ -1,0 +1,38 @@
+[
+ {
+  "start": "0x0047E580",
+  "note": "immediate at 0x00479B7A"
+ },
+ {
+  "start": "0x004836A0",
+  "note": "immediate at 0x0048366B"
+ },
+ {
+  "start": "0x005C0BFB",
+  "note": "starts with an exception-frame prolog call"
+ },
+ {
+  "start": "0x005C7E9B",
+  "note": "immediate at 0x005C7F6C"
+ },
+ {
+  "start": "0x005C9E39",
+  "note": "starts with an exception-frame prolog call"
+ },
+ {
+  "start": "0x005CA19B",
+  "note": "immediate at 0x005C350F"
+ },
+ {
+  "start": "0x005CD961",
+  "note": "starts with an exception-frame prolog call"
+ },
+ {
+  "start": "0x005CF189",
+  "note": "starts with an exception-frame prolog call"
+ },
+ {
+  "start": "0x005CF232",
+  "note": "starts with an exception-frame prolog call"
+ }
+]

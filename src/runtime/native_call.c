@@ -152,19 +152,48 @@ recomp_func_t recomp_lookup_kernel(uint32_t va)
 /* Native -> guest                                                     */
 /* ------------------------------------------------------------------ */
 
+/* Host frames of a thread whose stack is too small for the split (see below). */
+static RECOMP_TLS uint32_t t_alt_host_top;
+#define WA_ALT_HOST_STACK 0x00400000u
+
+/* Threads the game did not create (audio, timer and DLL threads calling a
+ * guest callback) keep the guest stack where it is, on their own stack below
+ * the native caller's frame, and run host frames on a separate region. The TEB
+ * limits are widened to cover both, so code that validates stack addresses
+ * (SEH dispatch) accepts either. */
+static uint32_t alt_host_stack(void)
+{
+    if (!t_alt_host_top) {
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        uint8_t *p = (uint8_t *)VirtualAlloc(NULL, WA_ALT_HOST_STACK, MEM_RESERVE | MEM_COMMIT,
+                                             PAGE_READWRITE);
+        if (!p) {
+            wa_log("[RT] thread %lu: cannot allocate a host stack\n", GetCurrentThreadId());
+            abort();
+        }
+        if ((uint8_t *)tib->StackLimit > p) tib->StackLimit = p;
+        if ((uint8_t *)tib->StackBase < p + WA_ALT_HOST_STACK)
+            tib->StackBase = p + WA_ALT_HOST_STACK;
+        t_alt_host_top = ((uint32_t)(uintptr_t)p + WA_ALT_HOST_STACK - 0x40u) & ~15u;
+        wa_log("[RT] thread %lu (not the game's, callback 0x%08X): host frames on a separate stack\n",
+               GetCurrentThreadId(), t_cb_target);
+    }
+    return t_alt_host_top;
+}
+
 static uint32_t __cdecl cb_pick_host_stack(uint32_t entry_esp)
 {
     t_cb_entry = entry_esp;
     if (t_host_resume) return (t_host_resume - 0x40u) & ~15u;
-    /* No guest frame on this thread yet (a thread the guest created): the
-     * guest stack starts here and host frames go below it. */
+    if (t_alt_host_top) return t_alt_host_top;
+    /* No guest frame on this thread yet (a thread the guest created, with a
+     * large stack: hk_CreateThread): the guest stack starts here and host
+     * frames go below it. */
     {
         uint32_t host_top = (entry_esp - WA_GUEST_STACK_SIZE) & ~15u;
-        if (!commit_thread_stack(host_top - 0x200000u, entry_esp)) {
-            wa_log("[RT] thread %lu: stack too small for the guest/host split\n",
-                   GetCurrentThreadId());
-            abort();
-        }
+        if (entry_esp < WA_GUEST_STACK_SIZE + 0x200000u ||
+            !commit_thread_stack(host_top - 0x200000u, entry_esp))
+            return alt_host_stack();
         return host_top;
     }
 }

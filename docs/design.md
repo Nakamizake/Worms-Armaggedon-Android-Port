@@ -17,11 +17,19 @@ Generated code reaches guest memory through `MEM32(va) = *(va + g_xbox_mem_offse
 Goal: prove the lifted code and the lockstep (LAN game against the original WA.exe) before any
 Android work. Everything Windows-side stays real.
 
-- Host exe is 32-bit, linked away from 0x400000. `g_xbox_mem_offset = 0`: guest pointers are host
-  pointers, so APIs take them as they are.
-- WA.exe is loaded with LoadLibrary at its preferred base 0x400000: a real module, so resources
-  (dialogs, bitmaps, strings) and the IAT work as Windows expects. Its `.text` is made
-  non-executable afterwards.
+- 32-bit host, `g_xbox_mem_offset = 0`: guest pointers are host pointers, so APIs take them as
+  they are.
+- WA.exe needs 0x400000-0x984000, and Windows fills that range (main stack, heaps, mapped files)
+  before any code of ours runs. So the process exe is a tiny stub (`src/stub/stub.c`, no CRT)
+  fixed at 0x400000 whose image is WA's size (a 0x990000 `.bss`). It loads `wa_core.dll`
+  (runtime + lifted code, base 0x10000000) and calls `wa_core_main`, which copies WA.exe's headers
+  and sections over the stub image, resolves the imports itself, installs the IAT hooks, makes
+  `.text` non-executable and enters the guest entry point. `GetModuleHandle(NULL)` is then the
+  stub module, whose resources Windows reads from the image in memory: WA's own.
+- The guest sees no SSE2 (`xbox_Cpuid` masks it): the CRT then takes its x87 paths, which the
+  lifter translates. Possible cross-play risk if game logic uses CRT math (see cpu_state.c).
+- Functions reached only through pointers can be missed by the disassembler; run
+  `tools/find_hidden_funcs.py` after a regen to write `config/seed_hidden.json`, then regen again.
 - Guest -> native: an indirect call to an address outside guest code (IAT entries, COM vtables,
   GetProcAddress results) goes through one thunk that switches esp to the guest stack and calls
   the native function. The callee pops its own args; the new guest esp is read back from esp.

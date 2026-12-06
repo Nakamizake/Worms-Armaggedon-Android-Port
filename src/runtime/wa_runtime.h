@@ -12,6 +12,9 @@
 
 void wa_log(const char *fmt, ...);
 
+/* main.c: full path of the user's WA.exe (what the game must see as its own path). */
+extern char g_wa_exe_path[260];
+
 /* native_call.c */
 void wa_native_init(void);
 /* Run fn on this thread with the guest stack starting at the current host stack top. */
