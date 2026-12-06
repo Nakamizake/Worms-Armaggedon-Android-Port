@@ -1,0 +1,3 @@
+[submodule "lib/xboxrecomp"]
+	path = lib/xboxrecomp
+	url = https://github.com/sp00nznet/xboxrecomp.git

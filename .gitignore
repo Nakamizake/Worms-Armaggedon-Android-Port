@@ -1,0 +1,4 @@
+local/
+build*/
+src/recomp/gen/
+*.iso

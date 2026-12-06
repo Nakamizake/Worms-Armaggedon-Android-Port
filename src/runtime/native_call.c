@@ -1,0 +1,310 @@
+/*
+ * Crossing between lifted guest code and native Windows code (stage 1, x86 host).
+ *
+ * Memory is mapped 1:1, so a guest pointer is a host pointer and native
+ * functions take guest arguments as they are. Only the stacks need care:
+ *
+ *   host thread stack (fully committed, inside the TEB limits)
+ *   +--------------------+  top
+ *   | guest stack 4 MB   |  g_esp lives here; native calls run here too
+ *   +--------------------+
+ *   | host C frames      |  lifted functions, this runtime
+ *   +--------------------+  bottom
+ *
+ * Guest -> native: an indirect call whose target is outside guest code ends in
+ * recomp_lookup_kernel, which returns native_trampoline. That switches esp to
+ * the guest stack (so the callee finds its arguments) and calls the target.
+ * The callee pops what it owns; esp after the call is the new guest esp.
+ *
+ * Native -> guest: WA.exe's .text is not executable. When Windows calls a
+ * guest address (WndProc, DlgProc, thread start, timers, enum callbacks), the
+ * execute fault reaches veh_handler, which sends the thread to cb_tramp. That
+ * moves esp back to the host area, runs the lifted function with g_esp at the
+ * native caller's frame, and returns to Windows with the stack the guest left.
+ */
+#include <windows.h>
+#include <dbghelp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "recomp_types.h"
+#include "wa_runtime.h"
+
+/* Native target picked by recomp_lookup_kernel, used by the very next call. */
+static RECOMP_TLS uint32_t t_native_target;
+/* Host esp to resume on when native code calls back into the guest; 0 = none. */
+static RECOMP_TLS uint32_t t_host_resume;
+/* Callback in flight: guest function and the native caller's esp at entry. */
+static RECOMP_TLS uint32_t t_cb_target;
+static RECOMP_TLS uint32_t t_cb_entry;
+static RECOMP_TLS int t_thread_ready;
+
+/* ------------------------------------------------------------------ */
+/* Per-thread guest setup                                              */
+/* ------------------------------------------------------------------ */
+
+/* The guest reads fs:[n] through g_fs_base. Give it its own TIB so guest SEH
+ * frames never enter the real chain, with the fields the MSVC CRT reads. */
+static void thread_init_guest(uint32_t guest_stack_top)
+{
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+    uint32_t *tib = (uint32_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE,
+                                             PAGE_READWRITE);
+    if (!tib) { wa_log("[RT] cannot allocate guest TIB\n"); abort(); }
+    memcpy(tib, teb, 0xFC0);
+    tib[0x00 / 4] = 0xFFFFFFFFu;                        /* SEH chain end */
+    tib[0x04 / 4] = guest_stack_top;                    /* StackBase */
+    tib[0x08 / 4] = guest_stack_top - WA_GUEST_STACK_SIZE; /* StackLimit */
+    tib[0x18 / 4] = (uint32_t)(uintptr_t)tib;           /* Self */
+    g_fs_base = (uint32_t)(uintptr_t)tib;
+    g_fp_top = 0;
+    g_fp_control_word = 0x027F;
+    g_mxcsr = 0x1F80;
+    g_eflags = 0x202;
+    g_df = 0;
+    t_thread_ready = 1;
+}
+
+/* Make [lo, top) of this thread's stack committed and tell the TEB, so host
+ * frames far below the current esp are valid stack memory. */
+static int commit_thread_stack(uint32_t lo, uint32_t top)
+{
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    uint32_t dealloc = *(uint32_t *)((uint8_t *)NtCurrentTeb() + 0xE0C); /* DeallocationStack */
+    if (lo < dealloc + 0x10000) return 0;
+    if (!VirtualAlloc((void *)(uintptr_t)lo, top - lo, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    if ((uint32_t)(uintptr_t)tib->StackLimit > lo) tib->StackLimit = (void *)(uintptr_t)lo;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Guest -> native                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Calls fn with esp = guest_esp + 4 (the guest's return-address slot is where
+ * this call's own return address goes) and ecx = in_ecx. Returns eax; edx and
+ * the esp left by the callee come back through the pointers. */
+__declspec(naked) static uint32_t __cdecl native_invoke(uint32_t fn, uint32_t guest_esp,
+                                                         uint32_t in_ecx, uint32_t *out_edx,
+                                                         uint32_t *out_esp)
+{
+    __asm {
+        push ebp
+        mov  ebp, esp
+        push ebx
+        push esi
+        push edi
+        mov  eax, [ebp + 8]
+        mov  edx, [ebp + 12]
+        mov  ecx, [ebp + 16]
+        mov  esi, esp
+        lea  esp, [edx + 4]
+        call eax
+        mov  ecx, esp
+        mov  esp, esi
+        mov  esi, [ebp + 20]
+        mov  [esi], edx
+        mov  esi, [ebp + 24]
+        mov  [esi], ecx
+        pop  edi
+        pop  esi
+        pop  ebx
+        pop  ebp
+        ret
+    }
+}
+
+static void native_trampoline(void)
+{
+    uint32_t target = t_native_target;
+    uint32_t saved_resume = t_host_resume;
+    uint32_t edx = 0, nesp = 0, eax;
+    volatile uint32_t marker = 0;
+
+    /* Callbacks during this call run below this frame and native_invoke's. */
+    t_host_resume = ((uint32_t)(uintptr_t)&marker - 0x400u) & ~15u;
+    eax = native_invoke(target, g_esp, g_ecx, &edx, &nesp);
+    t_host_resume = saved_resume;
+    g_eax = eax;
+    g_edx = edx;
+    g_esp = nesp;
+}
+
+static int is_native_code(uint32_t va)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (va >= WA_TEXT_LO && va < WA_TEXT_HI) return 0;
+    if (!VirtualQuery((void *)(uintptr_t)va, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                           PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+/* Last stop of every indirect call that is not lifted guest code. */
+recomp_func_t recomp_lookup_kernel(uint32_t va)
+{
+    if (!is_native_code(va)) return NULL;
+    t_native_target = va;
+    return native_trampoline;
+}
+
+/* ------------------------------------------------------------------ */
+/* Native -> guest                                                     */
+/* ------------------------------------------------------------------ */
+
+static uint32_t __cdecl cb_pick_host_stack(uint32_t entry_esp)
+{
+    t_cb_entry = entry_esp;
+    if (t_host_resume) return (t_host_resume - 0x40u) & ~15u;
+    /* No guest frame on this thread yet (a thread the guest created): the
+     * guest stack starts here and host frames go below it. */
+    {
+        uint32_t host_top = (entry_esp - WA_GUEST_STACK_SIZE) & ~15u;
+        if (!commit_thread_stack(host_top - 0x200000u, entry_esp)) {
+            wa_log("[RT] thread %lu: stack too small for the guest/host split\n",
+                   GetCurrentThreadId());
+            abort();
+        }
+        return host_top;
+    }
+}
+
+static uint64_t __cdecl cb_run(uint32_t in_ecx, uint32_t in_edx)
+{
+    uint32_t entry = t_cb_entry, va = t_cb_target;
+    uint32_t saved_resume = t_host_resume;
+    uint32_t ret_addr = MEM32(entry);
+    recomp_func_t fn = recomp_lookup(va);
+    uint32_t nesp;
+
+    if (!t_thread_ready) {
+        wa_log("[RT] thread %lu enters guest at 0x%08X\n", GetCurrentThreadId(), va);
+        thread_init_guest(entry);
+    }
+    if (!fn) { wa_log("[RT] callback to 0x%08X: no lifted function\n", va); abort(); }
+
+    t_host_resume = 0;
+    g_ecx = in_ecx;
+    g_edx = in_edx;
+    g_esp = entry;
+    fn();
+    nesp = g_esp;
+    MEM32(nesp - 4) = ret_addr;
+    t_host_resume = saved_resume;
+    return ((uint64_t)nesp << 32) | g_eax;
+}
+
+__declspec(naked) static void cb_tramp(void)
+{
+    __asm {
+        push ecx
+        push edx
+        lea  eax, [esp + 8]
+        push eax
+        call cb_pick_host_stack
+        add  esp, 4
+        pop  edx
+        pop  ecx
+        mov  esp, eax
+        push edx
+        push ecx
+        call cb_run
+        lea  esp, [edx - 4]
+        ret
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Exceptions                                                          */
+/* ------------------------------------------------------------------ */
+
+static void crash_report(PEXCEPTION_POINTERS ep)
+{
+    char buf[sizeof(SYMBOL_INFO) + 256];
+    SYMBOL_INFO *sym = (SYMBOL_INFO *)buf;
+    DWORD64 disp = 0;
+    const uint32_t *sp;
+    int i, shown = 0;
+
+    wa_log("[CRASH] code 0x%08lX at eip 0x%08lX, info %08lX %08lX, thread %lu\n",
+           ep->ExceptionRecord->ExceptionCode, ep->ContextRecord->Eip,
+           (unsigned long)ep->ExceptionRecord->ExceptionInformation[0],
+           (unsigned long)ep->ExceptionRecord->ExceptionInformation[1], GetCurrentThreadId());
+    wa_log("  guest eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X\n",
+           g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
+    memset(buf, 0, sizeof(buf));
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    if (SymFromAddr(GetCurrentProcess(), ep->ContextRecord->Eip, &disp, sym))
+        wa_log("  in %s+0x%llX\n", sym->Name, (unsigned long long)disp);
+    if (g_esp) {
+        sp = (const uint32_t *)(uintptr_t)g_esp;
+        wa_log("  guest return addresses:");
+        for (i = 0; i < 512 && shown < 16; i++)
+            if (sp[i] >= WA_TEXT_LO && sp[i] < WA_TEXT_HI) { wa_log(" %08X", sp[i]); shown++; }
+        wa_log("\n");
+    }
+}
+
+static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
+{
+    PEXCEPTION_RECORD rec = ep->ExceptionRecord;
+    DWORD code = rec->ExceptionCode;
+
+    if (code == EXCEPTION_ACCESS_VIOLATION && rec->ExceptionInformation[0] == 8) {
+        uint32_t va = (uint32_t)rec->ExceptionInformation[1];
+        if (va >= WA_TEXT_LO && va < WA_TEXT_HI && ep->ContextRecord->Eip == va &&
+            recomp_lookup(va)) {
+            t_cb_target = va;
+            ep->ContextRecord->Eip = (DWORD)(uintptr_t)cb_tramp;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+        code == EXCEPTION_STACK_OVERFLOW || code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+        code == EXCEPTION_PRIV_INSTRUCTION)
+        crash_report(ep);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* ------------------------------------------------------------------ */
+/* Startup                                                             */
+/* ------------------------------------------------------------------ */
+
+void wa_native_init(void)
+{
+    SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
+    SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
+    SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    AddVectoredExceptionHandler(1, veh_handler);
+}
+
+__declspec(naked) static void __cdecl call_on_stack(void (*fn)(void), uint32_t new_esp)
+{
+    __asm {
+        push ebp
+        mov  ebp, esp
+        mov  eax, [ebp + 8]
+        mov  esp, [ebp + 12]
+        call eax
+        mov  esp, ebp
+        pop  ebp
+        ret
+    }
+}
+
+void wa_run_guest_entry(void (*fn)(void))
+{
+    volatile uint32_t marker = 0;
+    uint32_t top = ((uint32_t)(uintptr_t)&marker - 0x1000u) & ~15u;
+    uint32_t host_top = (top - WA_GUEST_STACK_SIZE) & ~15u;
+
+    if (!commit_thread_stack(host_top - 0x200000u, top)) {
+        wa_log("[RT] main thread stack too small for the guest/host split\n");
+        abort();
+    }
+    thread_init_guest(top);
+    g_esp = top - 16;
+    PUSH32(g_esp, 0); /* return address of the entry point: never used */
+    call_on_stack(fn, host_top);
+}
