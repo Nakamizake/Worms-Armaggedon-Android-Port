@@ -10,6 +10,7 @@
  */
 #include <windows.h>
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "recomp_types.h"
@@ -147,7 +148,48 @@ static HANDLE WINAPI hk_CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T size,
                         flags | STACK_SIZE_PARAM_IS_A_RESERVATION, tid);
 }
 
+/* Test mode (WA_TEST_FOCUS=1): the game believes its window is in front, so
+ * tests can drive it with posted input (tools/poke.ps1) while the user keeps
+ * the real focus. WA ignores input while it is not the foreground window. */
+static int g_test_focus;
+
+static BOOL CALLBACK find_game_window(HWND h, LPARAM out)
+{
+    DWORD pid = 0;
+    char cls[16];
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(h) &&
+        GetClassNameA(h, cls, sizeof(cls)) && !strncmp(cls, "Afx:00400000", 12)) {
+        *(HWND *)out = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND game_window(void)
+{
+    HWND h = NULL;
+    EnumWindows(find_game_window, (LPARAM)&h);
+    return h;
+}
+
+static HWND WINAPI hk_GetForegroundWindow(void)
+{
+    HWND h;
+    if (g_test_focus && (h = game_window()) != NULL) return h;
+    return GetForegroundWindow();
+}
+
+static HWND WINAPI hk_GetActiveWindow(void)
+{
+    HWND h;
+    if (g_test_focus && (h = game_window()) != NULL) return h;
+    return GetActiveWindow();
+}
+
 static const struct { const char *dll, *fn; void *hook; } g_hooks[] = {
+    { "USER32.dll", "GetForegroundWindow", (void *)hk_GetForegroundWindow },
+    { "USER32.dll", "GetActiveWindow", (void *)hk_GetActiveWindow },
     { "KERNEL32.dll", "GetProcAddress", (void *)hk_GetProcAddress },
     { "KERNEL32.dll", "CreateThread", (void *)hk_CreateThread },
     { "ADVAPI32.dll", "RegQueryValueExA", (void *)hk_RegQueryValueExA },
@@ -187,6 +229,8 @@ int wa_install_hooks(void)
      * from it when there is no steam_appid.txt. */
     SetEnvironmentVariableA("SteamAppId", WA_STEAM_APP_ID);
     SetEnvironmentVariableA("SteamGameId", WA_STEAM_APP_ID);
+    g_test_focus = getenv("WA_TEST_FOCUS") && atoi(getenv("WA_TEST_FOCUS"));
+    if (g_test_focus) wa_log("[HOOK] test mode: the game window always counts as foreground\n");
     for (i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
         uint32_t *slot = iat_slot(g_hooks[i].dll, g_hooks[i].fn);
         DWORD old;

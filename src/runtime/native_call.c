@@ -39,6 +39,8 @@ static RECOMP_TLS uint32_t t_cb_target;
 static RECOMP_TLS uint32_t t_cb_entry;
 static RECOMP_TLS int t_thread_ready;
 
+static void sample_register(void);
+
 /* ------------------------------------------------------------------ */
 /* Per-thread guest setup                                              */
 /* ------------------------------------------------------------------ */
@@ -209,6 +211,7 @@ static uint64_t __cdecl cb_run(uint32_t in_ecx, uint32_t in_edx)
     if (!t_thread_ready) {
         wa_log("[RT] thread %lu enters guest at 0x%08X\n", GetCurrentThreadId(), va);
         thread_init_guest(entry);
+        sample_register();
     }
     if (!fn) { wa_log("[RT] callback to 0x%08X: no lifted function\n", va); abort(); }
 
@@ -300,6 +303,96 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
 /* Startup                                                             */
 /* ------------------------------------------------------------------ */
 
+/* ---- sampler (WA_SAMPLE=<ms>): where is each guest thread? ----
+ * Every period each thread that entered guest code is suspended just long
+ * enough to copy its stacks; symbols are looked up after it resumes (dbghelp
+ * and the heap take locks the suspended thread may hold). Logs the innermost
+ * host frames (lifted functions and runtime) and guest return addresses. */
+#define SAMPLE_MAX 32
+static struct { HANDLE h; DWORD tid; volatile uint32_t *esp; } g_sample[SAMPLE_MAX];
+static volatile LONG g_sample_n;
+static int g_sampling;
+
+static void sample_register(void)
+{
+    LONG i;
+    if (!g_sampling) return;
+    i = InterlockedIncrement(&g_sample_n) - 1;
+    if (i >= SAMPLE_MAX) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                    &g_sample[i].h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    g_sample[i].esp = &g_esp;
+    g_sample[i].tid = GetCurrentThreadId();
+}
+
+static void sample_symbol(uint32_t a, char *out, size_t n)
+{
+    char buf[sizeof(SYMBOL_INFO) + 128];
+    SYMBOL_INFO *sym = (SYMBOL_INFO *)buf;
+    DWORD64 disp = 0;
+    memset(buf, 0, sizeof(buf));
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 127;
+    if (SymFromAddr(GetCurrentProcess(), a, &disp, sym))
+        _snprintf(out, n, "%s+%llX", sym->Name, (unsigned long long)disp);
+    else
+        _snprintf(out, n, "%08X", a);
+    out[n - 1] = 0;
+}
+
+static DWORD WINAPI sampler_thread(LPVOID arg)
+{
+    DWORD period = (DWORD)(uintptr_t)arg;
+    uint8_t *core = (uint8_t *)GetModuleHandleA("wa_core.dll");
+    IMAGE_NT_HEADERS32 *nt = (IMAGE_NT_HEADERS32 *)(core + ((IMAGE_DOS_HEADER *)core)->e_lfanew);
+    uint32_t core_lo = (uint32_t)(uintptr_t)core, core_hi = core_lo + nt->OptionalHeader.SizeOfImage;
+    static uint32_t host[0x2000], guest[0x800];
+    char name[160];
+    LONG t = 0;
+    for (;;) {
+        CONTEXT ctx;
+        uint32_t gesp, hn, gn, i, shown;
+        LONG n = g_sample_n < SAMPLE_MAX ? g_sample_n : SAMPLE_MAX;
+        if (t == 0) Sleep(period);
+        if (t >= n || !g_sample[t].h) { t = 0; continue; }
+        if (SuspendThread(g_sample[t].h) == (DWORD)-1) { t++; continue; }
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        GetThreadContext(g_sample[t].h, &ctx);
+        gesp = *g_sample[t].esp;
+        hn = (uint32_t)sizeof(host);
+        gn = (uint32_t)sizeof(guest);
+        if (IsBadReadPtr((void *)(uintptr_t)ctx.Esp, hn)) hn = 0x400;
+        if (IsBadReadPtr((void *)(uintptr_t)gesp, gn)) gn = 0;
+        memcpy(host, (void *)(uintptr_t)ctx.Esp, hn);
+        if (gn) memcpy(guest, (void *)(uintptr_t)gesp, gn);
+        ResumeThread(g_sample[t].h);
+
+        sample_symbol(ctx.Eip, name, sizeof(name));
+        wa_log("[SAMPLE] thread %lu eip %s | host:", g_sample[t].tid, name);
+        t++;
+        for (i = 0, shown = 0; i < hn / 4 && shown < 10; i++)
+            if (host[i] >= core_lo && host[i] < core_hi) {
+                sample_symbol(host[i], name, sizeof(name));
+                wa_log(" %s", name);
+                shown++;
+            }
+        wa_log("\n  guest esp %08X:", gesp);
+        for (i = 0, shown = 0; i < gn / 4 && shown < 12; i++)
+            if (guest[i] >= WA_TEXT_LO && guest[i] < WA_TEXT_HI) { wa_log(" %08X", guest[i]); shown++; }
+        wa_log("\n");
+    }
+}
+
+static void sampler_start(void)
+{
+    const char *s = getenv("WA_SAMPLE");
+    if (!s || !atoi(s)) return;
+    g_sampling = 1;
+    sample_register();
+    CreateThread(NULL, 0, sampler_thread, (LPVOID)(uintptr_t)atoi(s), 0, NULL);
+    wa_log("[RT] sampling guest threads every %d ms\n", atoi(s));
+}
+
 void wa_native_init(void)
 {
     SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
@@ -334,6 +427,7 @@ void wa_run_guest_entry(void (*fn)(void))
     }
     thread_init_guest(top);
     g_esp = top - 16;
+    sampler_start();
     PUSH32(g_esp, 0); /* return address of the entry point: never used */
     call_on_stack(fn, host_top);
 }
