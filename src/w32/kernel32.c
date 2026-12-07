@@ -265,6 +265,47 @@ W32(LocalAlloc) { RET(2, guest_malloc(ARG(1) ? ARG(1) : 1, (ARG(0) & GMEM_ZEROIN
 W32(LocalReAlloc) { RET(3, guest_realloc(ARG(0), ARG(1), (ARG(2) & GMEM_ZEROINIT) != 0, 0)); }
 W32(LocalFree) { guest_free(ARG(0)); RET(1, 0); }
 
+/* Global atoms share USER32's name table (user32.c). "#123" is the integer atom 123. */
+uint32_t user_register_name(const char *name);
+uint32_t user_find_name(const char *name);
+const char *user_atom_name(uint32_t atom);
+
+static int int_atom(uint32_t p, uint32_t *atom)
+{
+    const char *s;
+    if (p <= 0xFFFF) { *atom = p; return 1; }
+    s = GSTR(p);
+    if (s[0] == '#') { *atom = (uint32_t)strtoul(s + 1, NULL, 10) & 0xFFFF; return 1; }
+    return 0;
+}
+W32(GlobalAddAtomA) { uint32_t a; RET(1, int_atom(ARG(0), &a) ? a : user_register_name(ARGS(0))); }
+W32(GlobalFindAtomA)
+{
+    uint32_t a;
+    if (int_atom(ARG(0), &a)) RET(1, a);
+    a = user_find_name(ARGS(0));
+    if (!a) set_last_error(2);
+    RET(1, a);
+}
+W32(GlobalDeleteAtom) { RET(1, 0); }
+W32(GlobalGetAtomNameA)
+{
+    const char *n = user_atom_name(ARG(0));
+    char num[8];
+    uint32_t L;
+    if (!n) {
+        if (ARG(0) >= 0xC000u || !ARG(0)) { set_last_error(87); RET(3, 0); }
+        snprintf(num, sizeof(num), "#%u", ARG(0));
+        n = num;
+    }
+    L = (uint32_t)strlen(n);
+    if (!ARG(2)) RET(3, 0);
+    if (L >= ARG(2)) L = ARG(2) - 1;
+    memcpy(ARGP(1), n, L);
+    MEM8(ARG(1) + L) = 0;
+    RET(3, L);
+}
+
 /* Toolhelp: there is no process or module list to walk here; the snapshot fails as on a
    system that refuses it (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED). */
 W32(CreateToolhelp32Snapshot)
@@ -888,6 +929,7 @@ const W32Export w32_kernel32_exports_core[] = {
     X(GlobalAlloc, 2), X(GlobalReAlloc, 3), X(GlobalFree, 1), X(GlobalLock, 1),
     X(GlobalUnlock, 1), X(GlobalHandle, 1), X(GlobalFlags, 1), X(GlobalSize, 1),
     X(LocalAlloc, 2), X(LocalReAlloc, 3), X(LocalFree, 1), X(FormatMessageA, 7), X(CreateToolhelp32Snapshot, 2), X(Module32First, 2), X(Module32Next, 2),
+    X(GlobalAddAtomA, 1), X(GlobalFindAtomA, 1), X(GlobalDeleteAtom, 1), X(GlobalGetAtomNameA, 3),
     X(Process32First, 2), X(Process32Next, 2),
     X(VirtualAlloc, 4), X(VirtualFree, 3), X(VirtualQuery, 3),
     X(TlsAlloc, 0), X(TlsFree, 1), X(TlsGetValue, 1), X(TlsSetValue, 2),

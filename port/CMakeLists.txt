@@ -32,6 +32,7 @@ target_link_libraries(wa_port PRIVATE wa_gen SDL3::SDL3)
 if(WIN32)
     # Lifted code keeps a host frame per guest frame: give the game thread room.
     target_link_options(wa_port PRIVATE -Wl,--stack,0x4000000)
+    target_link_libraries(wa_port PRIVATE ws2_32)
     # SDL3 needs the libiconv built with it, beside the exe: another libiconv-2.dll on
     # PATH (Git's, on msvcrt) sets errno in the wrong C runtime, and SDL then cuts
     # UTF-8 -> UTF-16 paths short at random (the game folder "disappears").

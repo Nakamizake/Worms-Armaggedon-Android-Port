@@ -838,3 +838,11 @@ const W32Export w32_kernel32_exports_file[] = {
     X(WritePrivateProfileStringA, 4),
     XEND
 };
+
+/* For other modules (LEADTOOLS) that take a file handle the game opened. */
+SDL_IOStream *w32_file_io(uint32_t h, const char **host)
+{
+    FileObj *f = (FileObj *)handle_get(h, H_FILE);
+    if (host) *host = f ? f->host : NULL;
+    return f ? f->io : NULL;
+}

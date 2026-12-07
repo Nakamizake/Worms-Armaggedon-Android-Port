@@ -23,6 +23,22 @@ uint32_t user_register_name(const char *name)
     return 0xC000u + (uint32_t)g_natoms++;
 }
 
+/* The same table answers the global atom calls (kernel32.c); atoms are never
+   deleted (WA adds a handful). */
+uint32_t user_find_name(const char *name)
+{
+    int i;
+    for (i = 0; i < g_natoms; i++)
+        if (!SDL_strcasecmp(g_atom_names[i], name)) return 0xC000u + (uint32_t)i;
+    return 0;
+}
+
+const char *user_atom_name(uint32_t atom)
+{
+    uint32_t i = atom - 0xC000u;
+    return i < (uint32_t)g_natoms ? g_atom_names[i] : NULL;
+}
+
 W32(RegisterWindowMessageA) { RET(1, user_register_name(ARGS(0))); }
 W32(RegisterClipboardFormatA) { RET(1, user_register_name(ARGS(0))); }
 

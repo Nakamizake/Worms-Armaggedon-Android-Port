@@ -238,3 +238,39 @@ stage 1 set (two 5-player online games, Quick CPU and offline games).
 - Open: the sound is checked by its levels only (continuous in a 2.5 minute CPU match, no
   dropouts); an ear test against the PC is pending. The title explosion clips, as any
   saturating mix of those sounds would.
+
+### Phase 5 result (2026-12-07)
+Two copies of the portable host on this PC play a LAN game: the second one sees the room, joins,
+gets the map thumbnail, both mark ready and the host starts. Their replays give the same
+`/getlog` up to the moment the test stopped the joiner (two minutes of turns, no desync).
+- `src/host/net.c`: portable sockets (Winsock here, BSD sockets elsewhere), IPv4, Winsock error
+  codes and option numbers on every host, `net_poll`, name resolution, local addresses.
+- `src/w32/wsock.c`: WSOCK32 over it. WA only uses `WSAAsyncSelect` (no `select`): every socket
+  is non-blocking and a poller thread posts FD_READ / FD_WRITE / FD_ACCEPT / FD_CONNECT / FD_CLOSE
+  to the window with Winsock's re-enabling rules (FD_READ again after each recv, FD_WRITE after
+  a send that would block, FD_ACCEPT after accept). `WSAAccept` calls the game's condition
+  function. `gethostbyname` of our own name (or "") gives the interface addresses. LAN uses
+  TCP 17011 (host) and UDP 17010/17012 broadcasts, all with SO_REUSEADDR, so two copies (or a
+  copy and the original) share one PC.
+- Global atoms (`GlobalAddAtomA` and co., the network window asks for one) share USER32's
+  name table.
+- `src/w32/lead.c` + `src/host/lmb.c`: LEADTOOLS 10. A joiner gets the host's map thumbnail
+  (data\current.thm: WA's 0x2C-byte header, then a LEAD 1-bit file, 1920x696) and loads it with
+  `L_LoadFileOffset` / `L_ConvertToDIB`; a host making a thumbnail saves one with
+  `L_ConvertFromDIB` / `L_SaveFileOffset`. LMB ("LTRI" header, 28 bytes) is CCITT G4 whose
+  codes are symbols of an adaptive arithmetic coder (Witten/Neal/Cleary, 17-bit registers):
+  mode symbols in 81 contexts (the two previous modes), run lengths in one 104-symbol model per
+  colour. Flag 0x40 in the header means rows stored bottom-up (LEADTOOLS 10 writes that for a
+  bitmap made from a DIB). Rewritten from lflmb10N.dll; `tools/lmbref` checks it: `lmbref.exe`
+  (32-bit, calls the game's own LEAD DLLs) against `lmbtest.exe` (our codec) on generated
+  images, encoder output identical byte for byte, decoding identical. The placeholder thumbnail
+  inside WA.exe ("Please wait while the level file loads", older writer, rows top-down) also
+  re-encodes to the same bytes. Image import (L_FileInfo, L_LoadFile, colour reduction,
+  resampling) is not done.
+- WININET: WA only uses it to upload a crash dump to the developers. The port refuses it
+  (`InternetOpenA` fails; the game would show its own message). WormNET goes through WSOCK32.
+- Test aids: `WA_TRACE_NET=1` logs socket calls and posted events. Two copies need their own
+  `--data` folder (copy `registry.reg`, `win.ini` and `c/`) and another `PlayerName` in its
+  win.ini. A joiner only sees rooms created while its list is open (as in stage 1).
+- Open: a LAN game against the original WA.exe; WormNET (not tried: it logs in on a public
+  server under the player's name).
