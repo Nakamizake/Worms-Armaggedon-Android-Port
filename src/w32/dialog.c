@@ -917,6 +917,8 @@ uint32_t dialog_create(uint32_t inst, uint32_t t, uint32_t parent, uint32_t proc
             continue;
         }
         if (title_ord) snprintf(ititle, sizeof(ititle), "#%u", title_ord);
+        if (w32_trace || getenv("WA_TRACE_DIALOGS"))
+            port_log("[USER]   item %u %s \"%s\" style %08X %d,%d %dx%d dlu\n", id, icls, ititle, ist, ix, iy, icx, icy);
         ch = wnd_create(iex | 4u, ic, ititle, (ist | WS_CHILD), dlu_x(dc, ix), dlu_y(dc, iy),
                         dlu_x(dc, icx), dlu_y(dc, icy), hdlg, id, inst, ch);
         if (!wnd_get(hdlg)) return 0;

@@ -239,7 +239,10 @@ W32(HeapDestroy) { RET(1, 1); }
 W32(HeapAlloc)
 {
     uint32_t p = guest_malloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0);
-    if (!p) set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    if (!p) {
+        port_log("[K32] HeapAlloc(%u bytes) failed (caller %08X)\n", ARG(2), MEM32(g_esp));
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
     RET(3, p);
 }
 W32(HeapFree) { guest_free(ARG(2)); RET(3, 1); }

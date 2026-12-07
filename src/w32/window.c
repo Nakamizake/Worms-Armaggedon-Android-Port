@@ -455,6 +455,10 @@ uint32_t wnd_create(uint32_t ex, WndClass *cls, const char *title, uint32_t styl
     snprintf(w->text, sizeof(w->text), "%s", title ? title : "");
     if ((uint32_t)x == 0x80000000u) { x = 64; y = 64; }
     if ((uint32_t)cx == 0x80000000u) { cx = 640; cy = 480; }
+    /* A negative size becomes 0, as on Windows. WormNET's lobby makes a strip 4 pixels
+       short of nothing and sizes a surface from its window rect. */
+    if (cx < 0) cx = 0;
+    if (cy < 0) cy = 0;
     w->x = x; w->y = y; w->w = cx; w->h = cy;
     wnd_frame_insets(w);
     link_child(parent, h, !(style & WS_CHILD));
@@ -853,6 +857,8 @@ W32(GetWindowRect)
         WARG(2);
         wnd_screen_origin(w, &x, &y);
         rect_set(ARG(1), x, y, x + w->w, y + w->h);
+        if (getenv("WA_TRACE_RECTS"))
+            port_log("[USER] GetWindowRect(%08X id %u) = %d,%d %dx%d from %08X%c", ARG(0), w->id, x, y, w->w, w->h, MEM32(g_esp), 10);
     }
     RET(2, 1);
 }
