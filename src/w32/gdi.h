@@ -18,9 +18,19 @@ typedef struct {
     int stock;              /* stock objects are never freed */
     uint32_t color;         /* brushes and pens: COLORREF */
     int style, width;       /* pens: style, width; brushes: style */
+    /* bitmaps: a DIB in guest memory (DDBs too; they just do not show their bits) */
+    int bw, bh, bpp, pitch, top_down, dib;
+    uint32_t bits;
+    uint32_t colors[256];   /* RGBQUAD */
+    int ncolors;
+    /* icons and cursors made by CreateIconIndirect */
+    uint32_t mask_bm, color_bm;
+    int hot_x, hot_y;
 } GdiObj;
 
 uint32_t gdi_obj_new(int kind, uint32_t color, int style, int width);
+/* A bitmap from a BITMAPINFO in guest memory; bits copied from src_bits when not 0. */
+uint32_t gdi_bitmap_from_info(uint32_t bmi, uint32_t src_bits, int dib);
 GdiObj *gdi_obj(uint32_t h);
 uint32_t gdi_sys_color(uint32_t index);
 

@@ -173,3 +173,37 @@ frame's `CreateWindowExA` ("Worms Armageddon", class `Afx:00400000:0:...`, style
   CreateFileW); one start-up run where the game folder briefly read as missing (not reproduced
   in 8 runs since; `WA_TRACE_FILES=1` logs directory listings); `WritePrivateProfileStringA`
   and profile enumeration are stubs.
+
+### Phase 3 result (2026-12-07)
+WA runs the Team17 intro, the title screen and the frontend through real OpenGL (8-bit texture,
+palette texture and shader, as on the PC), at about 60 frames/s. The main menu, the single
+player submenu and the options screen open and work by mouse; Esc goes back a screen and Quit
+leaves cleanly. Past the goal, "Quick game against the CPU" starts a match: the landscape, the
+worms and the HUD draw at the full window size (1914x1051 here) and the turns run, silent.
+- `src/w32/window.c`: classes, the window tree, hit testing, window longs, props, hooks.
+- `src/w32/message.c`: per-thread queues (posted and input messages share one FIFO; WM_PAINT,
+  WM_TIMER and WM_QUIT are made when it is empty), cross-thread SendMessage, timers, focus,
+  activation and capture, DefWindowProc, the SDL window (the first visible unowned top-level
+  window becomes it; guest screen coords = client origin + pixel), SDL input to WM_ messages,
+  WH_KEYBOARD / WH_MOUSE / WH_GETMESSAGE hooks.
+- `src/w32/dialog.c`: the dialog manager (DLGTEMPLATE and DLGTEMPLATEEX, modal and modeless,
+  IsDialogMessage navigation) and the Button, Edit, Static, ListBox, ComboBox and ScrollBar
+  classes. WA moves and draws its own controls, so the dialog-unit conversion only has to be
+  plausible; its dialogs end up 640x480 with the controls where WA puts them.
+- `src/w32/opengl.c`: WGL over one SDL GL 2.1 compatibility context, the GL 1.1 entry points,
+  the 2.0 ones through `wglGetProcAddress`, pixel formats; `SwapBuffers` logs frames/s.
+- `src/w32/gdi32.c`: DIB sections, memory DCs and bitmaps, BitBlt / StretchBlt with the
+  common rops, colour tables (WA builds its cursors with GDI and draws nothing else there).
+- `src/w32/winmm.c`: multimedia timers on host threads; `src/w32/wsock.c`: inert sockets
+  (start-up only, IPv4 only) and DirectSoundCreate failing with DSERR_NODRIVER (WA runs silent).
+- The settings store forces `Options\Renderer` = 6 (OpenGL): the user's seed says 4 (D3D9).
+- `CreateToolhelp32Snapshot` is refused (WA walks the module list when a match starts and
+  copes with the failure); `CoCreateInstance` is refused.
+- Test aids: `WA_SHOT=N` saves the back buffer every N frames (`WA_SHOT_KEEP=1` numbers them),
+  `WA_INPUT="ms:click X Y;ms:rclick X Y;ms:move X Y;ms:key VK;ms:text S;ms:dump"` plays input
+  from the SDL window's creation (clicks and keys held 150 ms, since WA polls GetKeyState;
+  `dump` logs the window tree), `WA_TRACE_INPUT=1`, `WA_TRACE_DIALOGS=1`. `tools/port_iter.sh`
+  keeps test windows from taking the focus (`WA_KEEP_FOCUS=1`). The main menu is up about 18 s
+  after start with a click at 14 s to skip the title.
+- Open: sound (phase 4), sockets (phase 5), the cursor is SDL's arrow and not WA's, guest SEH
+  is still fatal, the frontend runs at up to ~120 frames/s (swap interval not checked yet).

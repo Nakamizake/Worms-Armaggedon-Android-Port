@@ -243,6 +243,42 @@ W32(LocalAlloc) { RET(2, guest_malloc(ARG(1) ? ARG(1) : 1, (ARG(0) & GMEM_ZEROIN
 W32(LocalReAlloc) { RET(3, guest_realloc(ARG(0), ARG(1), (ARG(2) & GMEM_ZEROINIT) != 0, 0)); }
 W32(LocalFree) { guest_free(ARG(0)); RET(1, 0); }
 
+/* Toolhelp: there is no process or module list to walk here; the snapshot fails as on a
+   system that refuses it (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED). */
+W32(CreateToolhelp32Snapshot)
+{
+    port_log("[K32] CreateToolhelp32Snapshot(flags %X, pid %X): refused\n", ARG(0), ARG(1));
+    set_last_error(5);
+    RET(2, 0xFFFFFFFFu);
+}
+W32(Module32First) { set_last_error(18); RET(2, 0); }      /* ERROR_NO_MORE_FILES */
+W32(Module32Next) { set_last_error(18); RET(2, 0); }
+W32(Process32First) { set_last_error(18); RET(2, 0); }
+W32(Process32Next) { set_last_error(18); RET(2, 0); }
+
+/* FormatMessageA: system messages only, as "Error 0xNNNNNNNN." (no message tables here). */
+W32(FormatMessageA)
+{
+    uint32_t flags = ARG(0), code = ARG(2), buf = ARG(4), size = ARG(5), p;
+    char text[64];
+    uint32_t n;
+    if (!(flags & 0x1000u)) {
+        port_log("[K32] FormatMessageA flags %X: only FROM_SYSTEM is done\n", flags);
+        set_last_error(87);
+        RET(7, 0);
+    }
+    n = (uint32_t)snprintf(text, sizeof(text), "Error 0x%08X.\r\n", code);
+    if (flags & 0x100u) {                                   /* ALLOCATE_BUFFER */
+        p = guest_malloc(SDL_max(n + 1, size), 0);
+        MEM32(buf) = p;
+    } else {
+        if (size < n + 1) { set_last_error(122); RET(7, 0); }
+        p = buf;
+    }
+    memcpy(G2H(p), text, n + 1);
+    RET(7, n);
+}
+
 W32(VirtualAlloc)
 {
     uint32_t p = guest_vm_alloc(ARG(0), ARG(1), ARG(2) & (GMEM_RESERVE | GMEM_COMMIT));
@@ -829,7 +865,8 @@ const W32Export w32_kernel32_exports_core[] = {
     X(HeapReAlloc, 4), X(HeapSize, 3), X(HeapValidate, 3),
     X(GlobalAlloc, 2), X(GlobalReAlloc, 3), X(GlobalFree, 1), X(GlobalLock, 1),
     X(GlobalUnlock, 1), X(GlobalHandle, 1), X(GlobalFlags, 1), X(GlobalSize, 1),
-    X(LocalAlloc, 2), X(LocalReAlloc, 3), X(LocalFree, 1),
+    X(LocalAlloc, 2), X(LocalReAlloc, 3), X(LocalFree, 1), X(FormatMessageA, 7), X(CreateToolhelp32Snapshot, 2), X(Module32First, 2), X(Module32Next, 2),
+    X(Process32First, 2), X(Process32Next, 2),
     X(VirtualAlloc, 4), X(VirtualFree, 3), X(VirtualQuery, 3),
     X(TlsAlloc, 0), X(TlsFree, 1), X(TlsGetValue, 1), X(TlsSetValue, 2),
     X(FlsAlloc, 1), X(FlsFree, 1), X(FlsGetValue, 1), X(FlsSetValue, 2),

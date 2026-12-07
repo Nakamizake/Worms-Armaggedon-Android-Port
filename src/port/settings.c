@@ -533,6 +533,12 @@ int settings_load(void)
     /* The game lives at WA_GUEST_ROOT for the guest, whatever the seed says. */
     reg_value_set("HKEY_CURRENT_USER\\Software\\Team17SoftwareLTD\\WormsArmageddon", "PATH", 1,
                   WA_GUEST_ROOT, (uint32_t)strlen(WA_GUEST_ROOT) + 1);
+    /* The only renderer this host has: OpenGL shader (Options\Renderer = 6). */
+    {
+        uint32_t six = 6;
+        reg_value_set("HKEY_CURRENT_USER\\Software\\Team17SoftwareLTD\\WormsArmageddon\\Options", "Renderer", 4,
+                      &six, 4);
+    }
     /* Region (the nation flag default), as on the user's PC. */
     if (reg_value_get("HKEY_CURRENT_USER\\Control Panel\\International\\Geo", "Nation", NULL, NULL, NULL)) {
         reg_value_set("HKEY_CURRENT_USER\\Control Panel\\International\\Geo", "Nation", 1, "32", 3);

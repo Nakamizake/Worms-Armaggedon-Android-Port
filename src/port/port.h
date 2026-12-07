@@ -47,6 +47,8 @@ int guest_is_heap_block(uint32_t va);
 /* Small permanent guest allocations for the runtime itself (strings, structs). */
 uint32_t guest_static_alloc(uint32_t size);
 uint32_t guest_strdup(const char *s);
+/* A heap copy, freed with guest_free. */
+uint32_t guest_heap_strdup(const char *s);
 
 /* ---- PE image (loader.c) ---- */
 int pe_load(const char *host_path);
@@ -68,9 +70,7 @@ typedef struct {
 } W32Export;
 typedef struct {
     const char *dll;    /* lower case, with .dll */
-    const W32Export *exports;
-    const W32Export *exports2;   /* optional more tables (a DLL split over files) */
-    const W32Export *exports3;
+    const W32Export *tables[6];  /* a DLL split over files; unused slots NULL */
 } W32Module;
 
 uint32_t bridge_for(const char *dll, const char *name, uint16_t ordinal);

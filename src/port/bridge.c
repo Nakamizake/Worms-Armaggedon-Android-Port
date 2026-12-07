@@ -48,11 +48,13 @@ static const W32Export *table_find(const W32Export *x, const char *name, uint16_
 
 static const W32Export *export_find(const W32Module *m, const char *name, uint16_t ordinal)
 {
-    const W32Export *x;
+    int i;
     if (!m) return NULL;
-    x = table_find(m->exports, name, ordinal);
-    if (!x) x = table_find(m->exports2, name, ordinal);
-    return x ? x : table_find(m->exports3, name, ordinal);
+    for (i = 0; i < 6; i++) {
+        const W32Export *x = table_find(m->tables[i], name, ordinal);
+        if (x) return x;
+    }
+    return NULL;
 }
 
 int bridge_has_export(const char *dll, const char *name, uint16_t ordinal)
@@ -139,6 +141,7 @@ uint32_t guest_call(uint32_t va, int nargs, const uint32_t *args)
     uint32_t esp0 = g_esp;
     int i;
     if (!fn) fn = recomp_lookup(va);
+    if (!fn) fn = recomp_lookup_kernel(va);     /* a host bridge (our window procedures) */
     if (!fn) port_fatal("[CALL] guest function 0x%08X is not lifted\n", va);
     for (i = nargs - 1; i >= 0; i--) { g_esp -= 4; MEM32(g_esp) = args[i]; }
     g_esp -= 4;

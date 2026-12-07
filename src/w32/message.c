@@ -1,0 +1,1229 @@
+/*
+ * USER32: message queues, sent messages, timers, DefWindowProc, focus and
+ * activation, and the SDL window with its input.
+ *
+ * Each guest thread that touches messages has a queue. Posted and input
+ * messages share one FIFO; WM_QUIT, WM_PAINT and WM_TIMER are made when the
+ * queue has nothing else, as on Windows. A message sent to a window of another
+ * thread waits in the target's queue until that thread looks at its messages.
+ *
+ * One top-level window (the first visible unowned one: WA's main frame) is an
+ * SDL window whose drawable is the window's client area. Screen coordinates are
+ * the guest's own: a pixel of the SDL window is client origin + pixel.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "user.h"
+
+/* ------------------------------------------------------------------ */
+/* Queues                                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct { uint32_t hwnd, msg, wp, lp, time; int32_t x, y; } QMsg;
+
+typedef struct SendReq {
+    uint32_t hwnd, msg, wp, lp, result;
+    int done;
+    struct MsgQueue *from;
+    struct SendReq *next;
+} SendReq;
+
+typedef struct MsgQueue {
+    uint32_t tid;
+    SDL_Condition *cond;
+    QMsg *q;
+    int count, cap;
+    int quit;
+    uint32_t quit_code;
+    SendReq *sends;
+    uint32_t last_time;
+    int32_t last_x, last_y;
+} MsgQueue;
+
+#define QUEUE_MAX 32
+static MsgQueue g_queues[QUEUE_MAX];
+static int g_nqueues;
+static SDL_Mutex *g_mq_lock;
+static uint32_t g_wake_event;
+
+static uint32_t g_sdl_tid;           /* the thread that owns the SDL window (pumps events) */
+
+static uint32_t cur_tid(void) { return MEM32(g_fs_base + TIB_TID); }
+
+static void mq_init(void)
+{
+    if (g_mq_lock) return;
+    g_mq_lock = SDL_CreateMutex();
+}
+
+/* Caller holds g_mq_lock. */
+static MsgQueue *queue_for(uint32_t tid)
+{
+    int i;
+    for (i = 0; i < g_nqueues; i++)
+        if (g_queues[i].tid == tid) return &g_queues[i];
+    if (g_nqueues == QUEUE_MAX) port_fatal("[USER] too many message queues\n");
+    g_queues[g_nqueues].tid = tid;
+    g_queues[g_nqueues].cond = SDL_CreateCondition();
+    return &g_queues[g_nqueues++];
+}
+
+static void wake(MsgQueue *q)
+{
+    SDL_BroadcastCondition(q->cond);
+    if (q->tid == g_sdl_tid && g_wake_event) {
+        SDL_Event e;
+        SDL_zero(e);
+        e.type = g_wake_event;
+        SDL_PushEvent(&e);
+    }
+}
+
+/* Caller holds g_mq_lock. front = put it first (TranslateMessage's WM_CHAR). */
+static void enqueue(MsgQueue *q, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp, int front)
+{
+    QMsg *m;
+    if (q->count == q->cap) {
+        q->cap = q->cap ? q->cap * 2 : 64;
+        if (q->cap > 65536) {
+            port_log("[USER] queue of thread %X is full; dropping %04X\n", q->tid, msg);
+            q->cap /= 2;
+            return;
+        }
+        q->q = (QMsg *)SDL_realloc(q->q, sizeof(QMsg) * (size_t)q->cap);
+    }
+    if (front) {
+        memmove(q->q + 1, q->q, sizeof(QMsg) * (size_t)q->count);
+        m = q->q;
+    } else {
+        m = q->q + q->count;
+    }
+    q->count++;
+    m->hwnd = hwnd;
+    m->msg = msg;
+    m->wp = wp;
+    m->lp = lp;
+    m->time = (uint32_t)SDL_GetTicks();
+    m->x = g_mouse_x;
+    m->y = g_mouse_y;
+    wake(q);
+}
+
+int post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    Wnd *w = NULL;
+    uint32_t tid;
+    mq_init();
+    if (hwnd) {
+        w = wnd_get(hwnd);
+        if (!w) { set_last_error(1400); return 0; }
+        tid = w->tid;
+    } else {
+        tid = cur_tid();
+    }
+    SDL_LockMutex(g_mq_lock);
+    enqueue(queue_for(tid), hwnd, msg, wp, lp, 0);
+    SDL_UnlockMutex(g_mq_lock);
+    return 1;
+}
+
+/* Runs the messages other threads sent to this one. Caller holds g_mq_lock. */
+static void run_sends(MsgQueue *q)
+{
+    while (q->sends) {
+        SendReq *r = q->sends;
+        Wnd *w;
+        q->sends = r->next;
+        SDL_UnlockMutex(g_mq_lock);
+        w = wnd_get(r->hwnd);
+        r->result = w ? call_wndproc(w->wndproc, r->hwnd, r->msg, r->wp, r->lp) : 0;
+        SDL_LockMutex(g_mq_lock);
+        r->done = 1;
+        wake(r->from);
+    }
+}
+
+uint32_t send_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    Wnd *w = wnd_get(hwnd);
+    uint32_t me;
+    SendReq r;
+    MsgQueue *mine, *target;
+    if (!w) return 0;
+    me = cur_tid();
+    if (w->tid == me) return call_wndproc(w->wndproc, hwnd, msg, wp, lp);
+
+    /* Another thread's window: queue it there and wait, running what others send us. */
+    mq_init();
+    SDL_zero(r);
+    r.hwnd = hwnd; r.msg = msg; r.wp = wp; r.lp = lp;
+    SDL_LockMutex(g_mq_lock);
+    mine = queue_for(me);
+    target = queue_for(w->tid);
+    r.from = mine;
+    {
+        SendReq **pp = &target->sends;
+        while (*pp) pp = &(*pp)->next;
+        *pp = &r;
+    }
+    wake(target);
+    while (!r.done) {
+        run_sends(mine);
+        if (!r.done) SDL_WaitConditionTimeout(mine->cond, g_mq_lock, 20);
+    }
+    SDL_UnlockMutex(g_mq_lock);
+    return r.result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Timers                                                              */
+/* ------------------------------------------------------------------ */
+
+#define TIMER_MAX 64
+typedef struct { uint32_t hwnd, id, proc, tid, elapse; uint64_t due; int used; } Timer;
+static Timer g_timers[TIMER_MAX];
+static uint32_t g_next_timer_id = 0x7F00;
+
+W32(SetTimer)
+{
+    uint32_t hwnd = ARG(0), id = ARG(1), elapse = ARG(2), proc = ARG(3);
+    int i, free_i = -1;
+    Wnd *w = wnd_get(hwnd);
+    if (hwnd && !w) { set_last_error(1400); RET(4, 0); }
+    if (elapse < 10) elapse = 10;
+    mq_init();
+    SDL_LockMutex(g_mq_lock);
+    if (!hwnd) id = g_next_timer_id++;
+    for (i = 0; i < TIMER_MAX; i++) {
+        if (g_timers[i].used && hwnd && g_timers[i].hwnd == hwnd && g_timers[i].id == id) { free_i = i; break; }
+        if (!g_timers[i].used && free_i < 0) free_i = i;
+    }
+    if (free_i < 0) port_fatal("[USER] too many timers\n");
+    g_timers[free_i].used = 1;
+    g_timers[free_i].hwnd = hwnd;
+    g_timers[free_i].id = id;
+    g_timers[free_i].proc = proc;
+    g_timers[free_i].tid = w ? w->tid : cur_tid();
+    g_timers[free_i].elapse = elapse;
+    g_timers[free_i].due = SDL_GetTicks() + elapse;
+    SDL_UnlockMutex(g_mq_lock);
+    if (w32_trace) port_log("[USER] SetTimer(%08X, %u, %u ms, proc %08X)\n", hwnd, id, elapse, proc);
+    RET(4, id ? id : 1);
+}
+
+W32(KillTimer)
+{
+    int i, found = 0;
+    mq_init();
+    SDL_LockMutex(g_mq_lock);
+    for (i = 0; i < TIMER_MAX; i++)
+        if (g_timers[i].used && g_timers[i].hwnd == ARG(0) && g_timers[i].id == ARG(1)) {
+            g_timers[i].used = 0;
+            found = 1;
+        }
+    SDL_UnlockMutex(g_mq_lock);
+    RET(2, found);
+}
+
+static int timer_proc_known(uint32_t proc)
+{
+    int i;
+    for (i = 0; i < TIMER_MAX; i++)
+        if (g_timers[i].used && g_timers[i].proc == proc) return 1;
+    return 0;
+}
+
+/* ms until this thread's next timer (capped). Caller holds g_mq_lock. */
+static uint32_t next_timer_ms(uint32_t tid, uint32_t cap)
+{
+    uint64_t now = SDL_GetTicks();
+    int i;
+    for (i = 0; i < TIMER_MAX; i++)
+        if (g_timers[i].used && g_timers[i].tid == tid) {
+            uint64_t d = g_timers[i].due > now ? g_timers[i].due - now : 0;
+            if (d < cap) cap = (uint32_t)d;
+        }
+    return cap;
+}
+
+/* ------------------------------------------------------------------ */
+/* Focus, activation, capture                                          */
+/* ------------------------------------------------------------------ */
+
+uint32_t g_focus, g_active, g_capture;
+static int g_app_active;
+
+uint32_t set_focus(uint32_t h)
+{
+    uint32_t old = g_focus;
+    if (h && !wnd_get(h)) return 0;
+    if (h == old) return old;
+    if (h) {
+        uint32_t top = wnd_top_level(h);
+        if (top != g_active) {
+            set_active(top);
+            if (g_focus == h) return old;
+        }
+    }
+    g_focus = h;
+    if (old && wnd_get(old)) send_message(old, WM_KILLFOCUS, h, 0);
+    if (h && g_focus == h && wnd_get(h)) send_message(h, WM_SETFOCUS, old, 0);
+    return old;
+}
+
+static void activate_app(int on)
+{
+    uint32_t tops[256];
+    int n, i;
+    if (g_app_active == on) return;
+    g_app_active = on;
+    n = wnd_top_levels(tops, 256);
+    for (i = 0; i < n; i++)
+        if (wnd_get(tops[i])) send_message(tops[i], WM_ACTIVATEAPP, (uint32_t)on, on ? cur_tid() : 0);
+}
+
+void set_active(uint32_t h)
+{
+    uint32_t old = g_active;
+    if (h && !wnd_get(h)) return;
+    if (h == old) return;
+    g_active = h;
+    if (h) activate_app(1);
+    if (old && wnd_get(old)) {
+        send_message(old, WM_NCACTIVATE, 0, 0);
+        if (wnd_get(old)) send_message(old, WM_ACTIVATE, 0, h);
+    }
+    if (!h) {
+        set_focus(0);
+        activate_app(0);
+        return;
+    }
+    if (g_active == h && wnd_get(h)) {
+        Wnd *w = wnd_get(h);
+        send_message(h, WM_NCACTIVATE, 1, 0);
+        if (wnd_get(h)) send_message(h, WM_ACTIVATE, (w->style & WS_MINIMIZE) ? 0x10001u : 1u, old);
+    }
+}
+
+W32(SetFocus) { RET(1, set_focus(ARG(0) == HWND_DESKTOP_VALUE ? 0 : ARG(0))); }
+W32(GetFocus) { RET(0, g_focus); }
+W32(SetActiveWindow)
+{
+    uint32_t old = g_active;
+    set_active(wnd_top_level(ARG(0)));
+    RET(1, old);
+}
+W32(GetActiveWindow) { RET(0, g_active); }
+W32(GetForegroundWindow) { RET(0, g_active); }
+W32(SetForegroundWindow) { set_active(wnd_top_level(ARG(0))); RET(1, 1); }
+
+W32(SetCapture)
+{
+    uint32_t old = g_capture;
+    g_capture = ARG(0);
+    if (old && old != g_capture && wnd_get(old)) send_message(old, WM_CAPTURECHANGED, 0, g_capture);
+    if (user_sdl_window()) SDL_CaptureMouse(g_capture != 0);
+    RET(1, old);
+}
+W32(GetCapture) { RET(0, g_capture); }
+W32(ReleaseCapture)
+{
+    uint32_t old = g_capture;
+    g_capture = 0;
+    if (old && wnd_get(old)) send_message(old, WM_CAPTURECHANGED, 0, 0);
+    if (user_sdl_window()) SDL_CaptureMouse(false);
+    RET(0, 1);
+}
+W32(ClipCursor) { RET(1, 1); }   /* the SDL window keeps the mouse well enough */
+
+/* ------------------------------------------------------------------ */
+/* DefWindowProc                                                       */
+/* ------------------------------------------------------------------ */
+
+uint32_t def_window_proc(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    Wnd *w = wnd_get(hwnd);
+    if (!w) return 0;
+    switch (msg) {
+    case WM_NCCREATE:
+        return 1;
+    case WM_SETTEXT:
+        snprintf(w->text, sizeof(w->text), "%s", lp ? GSTR(lp) : "");
+        if (hwnd == user_sdl_hwnd()) user_sdl_sync(w);
+        return 1;
+    case WM_GETTEXT: {
+        size_t L = strlen(w->text);
+        if (!wp) return 0;
+        if (L >= wp) L = wp - 1;
+        memcpy(G2H(lp), w->text, L);
+        MEM8(lp + L) = 0;
+        return (uint32_t)L;
+    }
+    case WM_GETTEXTLENGTH:
+        return (uint32_t)strlen(w->text);
+    case WM_CLOSE:
+        wnd_destroy(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        w->invalid = 0;
+        return 0;
+    case WM_NCHITTEST:
+        return 1;                                       /* HTCLIENT */
+    case WM_SETCURSOR:
+        if ((w->style & WS_CHILD) && wnd_get(w->parent) &&
+            send_message(w->parent, WM_SETCURSOR, wp, lp))
+            return 1;
+        if ((lp & 0xFFFF) == 1 && w->cls->cursor) user_set_cursor(w->cls->cursor);
+        return 0;
+    case WM_NCACTIVATE:
+        return 1;
+    case WM_MOUSEACTIVATE:
+        if ((w->style & WS_CHILD) && wnd_get(w->parent)) {
+            uint32_t r = send_message(w->parent, WM_MOUSEACTIVATE, wp, lp);
+            if (r) return r;
+        }
+        return 1;                                       /* MA_ACTIVATE */
+    case WM_ACTIVATE:
+        if ((wp & 0xFFFF) && !(wp >> 16)) set_focus(hwnd);
+        return 0;
+    case WM_WINDOWPOSCHANGED: {
+        uint32_t flags = MEM32(lp + 24);
+        if (!(flags & 0x800u))
+            send_message(hwnd, WM_MOVE, 0, (uint32_t)(uint16_t)(w->x + w->bl) | ((uint32_t)(uint16_t)(w->y + w->bt) << 16));
+        if (!(flags & 0x1000u) && wnd_get(hwnd))
+            send_message(hwnd, WM_SIZE, 0, (uint32_t)(w->w - w->bl - w->br) | ((uint32_t)(w->h - w->bt - w->bb) << 16));
+        return 0;
+    }
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0u) == 0xF060u) send_message(hwnd, WM_CLOSE, 0, 0);   /* SC_CLOSE */
+        return 0;
+    case WM_SYSKEYDOWN:
+        if (wp == 0x73 && (lp & 0x20000000u))                              /* Alt+F4 */
+            post_message(wnd_top_level(hwnd), WM_SYSCOMMAND, 0xF060u, 0);
+        return 0;
+    case WM_CANCELMODE:
+        if (g_capture == hwnd) g_capture = 0;
+        return 0;
+    case WM_SETFONT:
+        w->font = wp;
+        return 0;
+    case WM_GETFONT:
+        return w->font;
+    case WM_MOUSEWHEEL:
+        if ((w->style & WS_CHILD) && wnd_get(w->parent)) return send_message(w->parent, msg, wp, lp);
+        return 0;
+    case 0x0011:                                        /* WM_QUERYENDSESSION */
+    case 0x0013:                                        /* WM_QUERYOPEN */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+W32(DefWindowProcA) { RET(4, def_window_proc(ARG(0), ARG(1), ARG(2), ARG(3))); }
+W32(CallWindowProcA) { RET(5, call_wndproc(ARG(0), ARG(1), ARG(2), ARG(3), ARG(4))); }
+
+W32(SendMessageA)
+{
+    if (ARG(0) == 0xFFFFu) {                            /* HWND_BROADCAST */
+        uint32_t tops[256];
+        int n = wnd_top_levels(tops, 256), i;
+        for (i = 0; i < n; i++) send_message(tops[i], ARG(1), ARG(2), ARG(3));
+        RET(4, 1);
+    }
+    RET(4, send_message(ARG(0), ARG(1), ARG(2), ARG(3)));
+}
+
+W32(PostMessageA)
+{
+    if (ARG(0) == 0xFFFFu) {
+        uint32_t tops[256];
+        int n = wnd_top_levels(tops, 256), i;
+        for (i = 0; i < n; i++) post_message(tops[i], ARG(1), ARG(2), ARG(3));
+        RET(4, 1);
+    }
+    RET(4, post_message(ARG(0), ARG(1), ARG(2), ARG(3)));
+}
+
+W32(PostThreadMessageA)
+{
+    mq_init();
+    SDL_LockMutex(g_mq_lock);
+    enqueue(queue_for(ARG(0)), 0, ARG(1), ARG(2), ARG(3), 0);
+    SDL_UnlockMutex(g_mq_lock);
+    RET(4, 1);
+}
+
+W32(PostQuitMessage)
+{
+    MsgQueue *q;
+    mq_init();
+    SDL_LockMutex(g_mq_lock);
+    q = queue_for(cur_tid());
+    q->quit = 1;
+    q->quit_code = ARG(0);
+    wake(q);
+    SDL_UnlockMutex(g_mq_lock);
+    port_log("[USER] PostQuitMessage(%d)\n", (int)ARG(0));
+    RET(1, 0);
+}
+
+W32(InSendMessage) { RET(0, 0); }
+
+/* ------------------------------------------------------------------ */
+/* Keyboard tables                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct { uint16_t sc; uint8_t vk, scan, ext, lrvk; } KeyMap;
+
+static const KeyMap g_keys[] = {
+    { SDL_SCANCODE_A, 'A', 0x1E, 0, 0 }, { SDL_SCANCODE_B, 'B', 0x30, 0, 0 }, { SDL_SCANCODE_C, 'C', 0x2E, 0, 0 },
+    { SDL_SCANCODE_D, 'D', 0x20, 0, 0 }, { SDL_SCANCODE_E, 'E', 0x12, 0, 0 }, { SDL_SCANCODE_F, 'F', 0x21, 0, 0 },
+    { SDL_SCANCODE_G, 'G', 0x22, 0, 0 }, { SDL_SCANCODE_H, 'H', 0x23, 0, 0 }, { SDL_SCANCODE_I, 'I', 0x17, 0, 0 },
+    { SDL_SCANCODE_J, 'J', 0x24, 0, 0 }, { SDL_SCANCODE_K, 'K', 0x25, 0, 0 }, { SDL_SCANCODE_L, 'L', 0x26, 0, 0 },
+    { SDL_SCANCODE_M, 'M', 0x32, 0, 0 }, { SDL_SCANCODE_N, 'N', 0x31, 0, 0 }, { SDL_SCANCODE_O, 'O', 0x18, 0, 0 },
+    { SDL_SCANCODE_P, 'P', 0x19, 0, 0 }, { SDL_SCANCODE_Q, 'Q', 0x10, 0, 0 }, { SDL_SCANCODE_R, 'R', 0x13, 0, 0 },
+    { SDL_SCANCODE_S, 'S', 0x1F, 0, 0 }, { SDL_SCANCODE_T, 'T', 0x14, 0, 0 }, { SDL_SCANCODE_U, 'U', 0x16, 0, 0 },
+    { SDL_SCANCODE_V, 'V', 0x2F, 0, 0 }, { SDL_SCANCODE_W, 'W', 0x11, 0, 0 }, { SDL_SCANCODE_X, 'X', 0x2D, 0, 0 },
+    { SDL_SCANCODE_Y, 'Y', 0x15, 0, 0 }, { SDL_SCANCODE_Z, 'Z', 0x2C, 0, 0 },
+    { SDL_SCANCODE_1, '1', 0x02, 0, 0 }, { SDL_SCANCODE_2, '2', 0x03, 0, 0 }, { SDL_SCANCODE_3, '3', 0x04, 0, 0 },
+    { SDL_SCANCODE_4, '4', 0x05, 0, 0 }, { SDL_SCANCODE_5, '5', 0x06, 0, 0 }, { SDL_SCANCODE_6, '6', 0x07, 0, 0 },
+    { SDL_SCANCODE_7, '7', 0x08, 0, 0 }, { SDL_SCANCODE_8, '8', 0x09, 0, 0 }, { SDL_SCANCODE_9, '9', 0x0A, 0, 0 },
+    { SDL_SCANCODE_0, '0', 0x0B, 0, 0 },
+    { SDL_SCANCODE_RETURN, 0x0D, 0x1C, 0, 0 }, { SDL_SCANCODE_ESCAPE, 0x1B, 0x01, 0, 0 },
+    { SDL_SCANCODE_BACKSPACE, 0x08, 0x0E, 0, 0 }, { SDL_SCANCODE_TAB, 0x09, 0x0F, 0, 0 },
+    { SDL_SCANCODE_SPACE, 0x20, 0x39, 0, 0 },
+    { SDL_SCANCODE_MINUS, 0xBD, 0x0C, 0, 0 }, { SDL_SCANCODE_EQUALS, 0xBB, 0x0D, 0, 0 },
+    { SDL_SCANCODE_LEFTBRACKET, 0xDB, 0x1A, 0, 0 }, { SDL_SCANCODE_RIGHTBRACKET, 0xDD, 0x1B, 0, 0 },
+    { SDL_SCANCODE_BACKSLASH, 0xDC, 0x2B, 0, 0 }, { SDL_SCANCODE_SEMICOLON, 0xBA, 0x27, 0, 0 },
+    { SDL_SCANCODE_APOSTROPHE, 0xDE, 0x28, 0, 0 }, { SDL_SCANCODE_GRAVE, 0xC0, 0x29, 0, 0 },
+    { SDL_SCANCODE_COMMA, 0xBC, 0x33, 0, 0 }, { SDL_SCANCODE_PERIOD, 0xBE, 0x34, 0, 0 },
+    { SDL_SCANCODE_SLASH, 0xBF, 0x35, 0, 0 }, { SDL_SCANCODE_CAPSLOCK, 0x14, 0x3A, 0, 0 },
+    { SDL_SCANCODE_NONUSBACKSLASH, 0xE2, 0x56, 0, 0 }, { SDL_SCANCODE_INTERNATIONAL1, 0xC1, 0x73, 0, 0 },
+    { SDL_SCANCODE_KP_COMMA, 0xC2, 0x7E, 0, 0 },
+    { SDL_SCANCODE_F1, 0x70, 0x3B, 0, 0 }, { SDL_SCANCODE_F2, 0x71, 0x3C, 0, 0 }, { SDL_SCANCODE_F3, 0x72, 0x3D, 0, 0 },
+    { SDL_SCANCODE_F4, 0x73, 0x3E, 0, 0 }, { SDL_SCANCODE_F5, 0x74, 0x3F, 0, 0 }, { SDL_SCANCODE_F6, 0x75, 0x40, 0, 0 },
+    { SDL_SCANCODE_F7, 0x76, 0x41, 0, 0 }, { SDL_SCANCODE_F8, 0x77, 0x42, 0, 0 }, { SDL_SCANCODE_F9, 0x78, 0x43, 0, 0 },
+    { SDL_SCANCODE_F10, 0x79, 0x44, 0, 0 }, { SDL_SCANCODE_F11, 0x7A, 0x57, 0, 0 }, { SDL_SCANCODE_F12, 0x7B, 0x58, 0, 0 },
+    { SDL_SCANCODE_PRINTSCREEN, 0x2C, 0x37, 1, 0 }, { SDL_SCANCODE_SCROLLLOCK, 0x91, 0x46, 0, 0 },
+    { SDL_SCANCODE_PAUSE, 0x13, 0x45, 0, 0 },
+    { SDL_SCANCODE_INSERT, 0x2D, 0x52, 1, 0 }, { SDL_SCANCODE_HOME, 0x24, 0x47, 1, 0 },
+    { SDL_SCANCODE_PAGEUP, 0x21, 0x49, 1, 0 }, { SDL_SCANCODE_DELETE, 0x2E, 0x53, 1, 0 },
+    { SDL_SCANCODE_END, 0x23, 0x4F, 1, 0 }, { SDL_SCANCODE_PAGEDOWN, 0x22, 0x51, 1, 0 },
+    { SDL_SCANCODE_RIGHT, 0x27, 0x4D, 1, 0 }, { SDL_SCANCODE_LEFT, 0x25, 0x4B, 1, 0 },
+    { SDL_SCANCODE_DOWN, 0x28, 0x50, 1, 0 }, { SDL_SCANCODE_UP, 0x26, 0x48, 1, 0 },
+    { SDL_SCANCODE_NUMLOCKCLEAR, 0x90, 0x45, 1, 0 }, { SDL_SCANCODE_KP_DIVIDE, 0x6F, 0x35, 1, 0 },
+    { SDL_SCANCODE_KP_MULTIPLY, 0x6A, 0x37, 0, 0 }, { SDL_SCANCODE_KP_MINUS, 0x6D, 0x4A, 0, 0 },
+    { SDL_SCANCODE_KP_PLUS, 0x6B, 0x4E, 0, 0 }, { SDL_SCANCODE_KP_ENTER, 0x0D, 0x1C, 1, 0 },
+    { SDL_SCANCODE_KP_1, 0x61, 0x4F, 0, 0 }, { SDL_SCANCODE_KP_2, 0x62, 0x50, 0, 0 }, { SDL_SCANCODE_KP_3, 0x63, 0x51, 0, 0 },
+    { SDL_SCANCODE_KP_4, 0x64, 0x4B, 0, 0 }, { SDL_SCANCODE_KP_5, 0x65, 0x4C, 0, 0 }, { SDL_SCANCODE_KP_6, 0x66, 0x4D, 0, 0 },
+    { SDL_SCANCODE_KP_7, 0x67, 0x47, 0, 0 }, { SDL_SCANCODE_KP_8, 0x68, 0x48, 0, 0 }, { SDL_SCANCODE_KP_9, 0x69, 0x49, 0, 0 },
+    { SDL_SCANCODE_KP_0, 0x60, 0x52, 0, 0 }, { SDL_SCANCODE_KP_PERIOD, 0x6E, 0x53, 0, 0 },
+    { SDL_SCANCODE_LCTRL, 0x11, 0x1D, 0, 0xA2 }, { SDL_SCANCODE_LSHIFT, 0x10, 0x2A, 0, 0xA0 },
+    { SDL_SCANCODE_LALT, 0x12, 0x38, 0, 0xA4 }, { SDL_SCANCODE_LGUI, 0x5B, 0x5B, 1, 0 },
+    { SDL_SCANCODE_RCTRL, 0x11, 0x1D, 1, 0xA3 }, { SDL_SCANCODE_RSHIFT, 0x10, 0x36, 0, 0xA1 },
+    { SDL_SCANCODE_RALT, 0x12, 0x38, 1, 0xA5 }, { SDL_SCANCODE_RGUI, 0x5C, 0x5C, 1, 0 },
+    { SDL_SCANCODE_APPLICATION, 0x5D, 0x5D, 1, 0 },
+};
+
+static const KeyMap *key_by_sc(SDL_Scancode sc)
+{
+    size_t i;
+    for (i = 0; i < SDL_arraysize(g_keys); i++)
+        if (g_keys[i].sc == sc) return &g_keys[i];
+    return NULL;
+}
+
+/* MapVirtualKeyA(code, type): 0 vk->scan, 1 scan->vk, 2 vk->char, 3 scan->vk (left/right). */
+W32(MapVirtualKeyA)
+{
+    uint32_t code = ARG(0), type = ARG(1);
+    size_t i;
+    for (i = 0; i < SDL_arraysize(g_keys); i++) {
+        const KeyMap *k = &g_keys[i];
+        switch (type) {
+        case 0: if (k->vk == code || (k->lrvk && k->lrvk == code)) RET(2, k->scan); break;
+        case 1: if (k->scan == code && !k->ext) RET(2, k->vk); break;
+        case 3: if (k->scan == code && !k->ext) RET(2, k->lrvk ? k->lrvk : k->vk); break;
+        case 2:
+            if (code >= 'A' && code <= 'Z') RET(2, code);
+            if (code >= '0' && code <= '9') RET(2, code);
+            if (code == 0x20 || code == 0x0D || code == 0x08 || code == 0x09 || code == 0x1B) RET(2, code);
+            if (code >= 0x60 && code <= 0x69) RET(2, '0' + code - 0x60);
+            switch (code) {
+            case 0xBD: RET(2, '-'); case 0xBB: RET(2, '='); case 0xDB: RET(2, '[');
+            case 0xDD: RET(2, ']'); case 0xDC: RET(2, '\\'); case 0xBA: RET(2, ';');
+            case 0xDE: RET(2, '\''); case 0xC0: RET(2, '`'); case 0xBC: RET(2, ',');
+            case 0xBE: RET(2, '.'); case 0xBF: RET(2, '/');
+            default: RET(2, 0);
+            }
+        default: RET(2, 0);
+        }
+    }
+    RET(2, 0);
+}
+
+/* VkKeyScanA(ch): low byte vk, high byte shift state (1 = shift). US layout. */
+W32(VkKeyScanA)
+{
+    static const char shifted_digits[] = ")!@#$%^&*(";
+    static const struct { char c; uint8_t vk, shift; } sym[] = {
+        { '-', 0xBD, 0 }, { '_', 0xBD, 1 }, { '=', 0xBB, 0 }, { '+', 0xBB, 1 }, { '[', 0xDB, 0 },
+        { '{', 0xDB, 1 }, { ']', 0xDD, 0 }, { '}', 0xDD, 1 }, { '\\', 0xDC, 0 }, { '|', 0xDC, 1 },
+        { ';', 0xBA, 0 }, { ':', 0xBA, 1 }, { '\'', 0xDE, 0 }, { '"', 0xDE, 1 }, { '`', 0xC0, 0 },
+        { '~', 0xC0, 1 }, { ',', 0xBC, 0 }, { '<', 0xBC, 1 }, { '.', 0xBE, 0 }, { '>', 0xBE, 1 },
+        { '/', 0xBF, 0 }, { '?', 0xBF, 1 }, { ' ', 0x20, 0 }, { '\r', 0x0D, 0 }, { '\t', 0x09, 0 },
+        { 8, 0x08, 0 }, { 27, 0x1B, 0 },
+    };
+    char c = (char)ARG(0);
+    const char *p;
+    size_t i;
+    if (c >= 'a' && c <= 'z') RET(1, (uint32_t)(c - 'a' + 'A'));
+    if (c >= 'A' && c <= 'Z') RET(1, 0x100u | (uint32_t)c);
+    if (c >= '0' && c <= '9') RET(1, (uint32_t)c);
+    if (c && (p = strchr(shifted_digits, c))) RET(1, 0x100u | (uint32_t)('0' + (p - shifted_digits)));
+    for (i = 0; i < SDL_arraysize(sym); i++)
+        if (sym[i].c == c) RET(1, sym[i].vk | (sym[i].shift ? 0x100u : 0u));
+    RET(1, 0xFFFFu);
+}
+
+W32(GetAsyncKeyState) { RET(1, (g_key_state[ARG(0) & 255] & 0x80) ? 0x8000u : 0u); }
+
+/* ------------------------------------------------------------------ */
+/* The SDL window                                                      */
+/* ------------------------------------------------------------------ */
+
+static SDL_Window *g_sdl_win;
+static uint32_t g_sdl_hwnd;
+static int g_sdl_w, g_sdl_h, g_sdl_shown;
+
+SDL_Window *user_sdl_window(void) { return g_sdl_win; }
+uint32_t user_sdl_hwnd(void) { return g_sdl_hwnd; }
+
+static void client_size(Wnd *w, int *cw, int *ch)
+{
+    *cw = SDL_max(1, w->w - w->bl - w->br);
+    *ch = SDL_max(1, w->h - w->bt - w->bb);
+}
+
+SDL_Window *user_bind_sdl(uint32_t hwnd)
+{
+    Wnd *w = wnd_get(hwnd);
+    int cw, ch;
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN;
+    if (g_sdl_win) return g_sdl_hwnd == hwnd ? g_sdl_win : NULL;
+    if (!w) return NULL;
+    w32_video_init();
+    client_size(w, &cw, &ch);
+    if (!(w->style & WS_CAPTION)) flags |= SDL_WINDOW_BORDERLESS;
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    g_sdl_win = SDL_CreateWindow(w->text[0] ? w->text : "Worms Armageddon", cw, ch, flags);
+    if (!g_sdl_win) port_fatal("[USER] SDL_CreateWindow failed: %s\n", SDL_GetError());
+    g_sdl_hwnd = hwnd;
+    g_sdl_tid = w->tid;
+    g_sdl_w = cw;
+    g_sdl_h = ch;
+    if (!g_wake_event) g_wake_event = SDL_RegisterEvents(1);
+    SDL_StartTextInput(g_sdl_win);
+    port_log("[USER] SDL window for %08X \"%s\": %dx%d\n", hwnd, w->text, cw, ch);
+    return g_sdl_win;
+}
+
+void user_sdl_sync(Wnd *w)
+{
+    int cw, ch;
+    if (w->hwnd != g_sdl_hwnd) {
+        if (!g_sdl_win && !(w->style & WS_CHILD) && !w->owner && (w->style & WS_VISIBLE))
+            user_bind_sdl(w->hwnd);
+        if (w->hwnd != g_sdl_hwnd) return;
+    }
+    client_size(w, &cw, &ch);
+    if (cw != g_sdl_w || ch != g_sdl_h) {
+        float d = SDL_GetWindowPixelDensity(g_sdl_win);
+        if (d <= 0) d = 1;
+        SDL_SetWindowSize(g_sdl_win, (int)(cw / d + 0.5f), (int)(ch / d + 0.5f));
+        g_sdl_w = cw;
+        g_sdl_h = ch;
+        port_log("[USER] SDL window size %dx%d\n", cw, ch);
+    }
+    if ((w->style & WS_VISIBLE) && !g_sdl_shown) { SDL_ShowWindow(g_sdl_win); g_sdl_shown = 1; }
+    else if (!(w->style & WS_VISIBLE) && g_sdl_shown) { SDL_HideWindow(g_sdl_win); g_sdl_shown = 0; }
+    SDL_SetWindowTitle(g_sdl_win, w->text[0] ? w->text : "Worms Armageddon");
+}
+
+/* SDL window point -> guest screen coordinates. */
+static void sdl_to_screen(float fx, float fy, int32_t *sx, int32_t *sy)
+{
+    Wnd *w = wnd_get(g_sdl_hwnd);
+    int ox = 0, oy = 0, pw = g_sdl_w, ph = g_sdl_h, ww = 1, wh = 1;
+    if (w) wnd_client_origin(w, &ox, &oy);
+    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
+    if (ww < 1) ww = 1;
+    if (wh < 1) wh = 1;
+    *sx = ox + (int32_t)(fx * (float)pw / (float)ww);
+    *sy = oy + (int32_t)(fy * (float)ph / (float)wh);
+}
+
+/* SetCursorPos: the game re-centres the mouse; move the real one too. */
+void user_warp_mouse(int32_t sx, int32_t sy)
+{
+    Wnd *w = wnd_get(g_sdl_hwnd);
+    int ox, oy, ww, wh;
+    g_mouse_x = sx;
+    g_mouse_y = sy;
+    if (!w || !g_sdl_win || !(SDL_GetWindowFlags(g_sdl_win) & SDL_WINDOW_INPUT_FOCUS)) return;
+    wnd_client_origin(w, &ox, &oy);
+    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
+    SDL_WarpMouseInWindow(g_sdl_win, (float)(sx - ox) * (float)ww / (float)g_sdl_w,
+                          (float)(sy - oy) * (float)wh / (float)g_sdl_h);
+}
+
+static uint32_t mouse_keys(void)
+{
+    uint32_t k = 0;
+    if (g_key_state[0x01] & 0x80) k |= 0x01;
+    if (g_key_state[0x02] & 0x80) k |= 0x02;
+    if (g_key_state[0x10] & 0x80) k |= 0x04;
+    if (g_key_state[0x11] & 0x80) k |= 0x08;
+    if (g_key_state[0x04] & 0x80) k |= 0x10;
+    return k;
+}
+
+static void key_set(uint8_t vk, int down)
+{
+    if (down) {
+        if (!(g_key_state[vk] & 0x80)) g_key_state[vk] ^= 1;    /* toggle on each press */
+        g_key_state[vk] |= 0x80;
+    } else {
+        g_key_state[vk] &= (uint8_t)~0x80;
+    }
+}
+
+static void post_to(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
+{
+    if (hwnd && wnd_get(hwnd)) post_message(hwnd, msg, wp, lp);
+}
+
+/* Double clicks: per button, the last press. */
+static struct { uint64_t t; int32_t x, y; uint32_t hwnd; } g_last_down[3];
+
+static void mouse_button(int b, int down)
+{
+    static const uint8_t vks[3] = { 0x01, 0x04, 0x02 };     /* SDL left, middle, right */
+    static const uint32_t msgs[3][2] = { { WM_LBUTTONUP, WM_LBUTTONDOWN }, { WM_MBUTTONUP, WM_MBUTTONDOWN },
+                                         { WM_RBUTTONUP, WM_RBUTTONDOWN } };
+    uint32_t target, msg = msgs[b][down];
+    Wnd *t;
+    int cx, cy;
+    key_set(vks[b], down);
+    target = g_capture ? g_capture : wnd_from_point(g_mouse_x, g_mouse_y);
+    t = wnd_get(target);
+    if (!t) return;
+    if (down) {
+        uint32_t top = wnd_top_level(target);
+        uint64_t now = SDL_GetTicks();
+        if (top != g_active) {
+            uint32_t r = send_message(target, WM_MOUSEACTIVATE, top, 1u | (msg << 16));
+            if (r != 3 && r != 4) set_active(top);         /* not MA_NOACTIVATE(ANDEAT) */
+        }
+        if (!(t = wnd_get(target))) return;
+        if ((t->cls->style & 8u) && g_last_down[b].hwnd == target && now - g_last_down[b].t < 500 &&
+            SDL_abs(g_last_down[b].x - g_mouse_x) <= 4 && SDL_abs(g_last_down[b].y - g_mouse_y) <= 4) {
+            msg += 2;                                       /* xBUTTONDBLCLK */
+            g_last_down[b].t = 0;
+        } else {
+            g_last_down[b].t = now;
+            g_last_down[b].x = g_mouse_x;
+            g_last_down[b].y = g_mouse_y;
+            g_last_down[b].hwnd = target;
+        }
+    }
+    wnd_client_origin(t, &cx, &cy);
+    if (getenv("WA_TRACE_INPUT"))
+        port_log("[INPUT] %04X at %d,%d -> %08X class %s id %u style %08X (client %d,%d)\n", msg, g_mouse_x, g_mouse_y,
+                 target, t->cls->name, t->id, t->style, g_mouse_x - cx, g_mouse_y - cy);
+    post_to(target, msg, mouse_keys(),
+            (uint32_t)(uint16_t)(g_mouse_x - cx) | ((uint32_t)(uint16_t)(g_mouse_y - cy) << 16));
+}
+
+static void mouse_moved(void)
+{
+    uint32_t target = g_capture ? g_capture : wnd_from_point(g_mouse_x, g_mouse_y);
+    Wnd *t = wnd_get(target);
+    int cx, cy;
+    if (!t) return;
+    if (!g_capture) {
+        send_message(target, WM_SETCURSOR, target, 1u | (WM_MOUSEMOVE << 16));
+        if (!(t = wnd_get(target))) return;
+    }
+    wnd_client_origin(t, &cx, &cy);
+    post_to(target, WM_MOUSEMOVE, mouse_keys(),
+            (uint32_t)(uint16_t)(g_mouse_x - cx) | ((uint32_t)(uint16_t)(g_mouse_y - cy) << 16));
+}
+
+static void key_event(const SDL_KeyboardEvent *e)
+{
+    const KeyMap *k = key_by_sc(e->scancode);
+    uint32_t target = g_focus ? g_focus : g_active, lp, msg;
+    int alt;
+    uint8_t vk;
+    int was_down;
+    if (!k) return;
+    vk = k->vk;
+    was_down = (g_key_state[vk] & 0x80) != 0;
+    if (k->lrvk) {
+        uint8_t other = (uint8_t)(k->lrvk ^ 1);             /* the other side's vk */
+        key_set(k->lrvk, e->down);
+        key_set(vk, e->down || (g_key_state[other] & 0x80));
+    } else {
+        key_set(vk, e->down);
+    }
+    alt = (g_key_state[0x12] & 0x80) != 0;
+    lp = 1u | ((uint32_t)k->scan << 16) | (k->ext ? 0x01000000u : 0u) | (alt ? 0x20000000u : 0u);
+    if (!e->down) lp |= 0xC0000000u;
+    else if (was_down) lp |= 0x40000000u;
+    if (vk == 0x12 || vk == 0x79 || (alt && !(g_key_state[0x11] & 0x80)))
+        msg = e->down ? WM_SYSKEYDOWN : WM_SYSKEYUP;
+    else
+        msg = e->down ? WM_KEYDOWN : WM_KEYUP;
+    if (getenv("WA_TRACE_INPUT")) {
+        Wnd *w = wnd_get(target);
+        port_log("[INPUT] %04X vk %02X -> %08X class %s id %u (focus %08X active %08X)\n", msg, vk, target,
+                 w && w->cls ? w->cls->name : "-", w ? w->id : 0, g_focus, g_active);
+    }
+    if (!target) return;
+    post_to(target, msg, vk, lp);
+}
+
+/* UTF-8 text -> WM_CHAR in code page 1252 (Latin-1 part). */
+static void text_event(const char *s)
+{
+    uint32_t target = g_focus ? g_focus : g_active;
+    while (*s) {
+        Uint32 cp = SDL_StepUTF8(&s, NULL);
+        if (!cp) break;
+        if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp < 0xA0) || cp > 0xFF) continue;
+        post_to(target, WM_CHAR, cp, 1u);
+    }
+}
+
+static int g_quit_posted;
+
+static void handle_event(const SDL_Event *e)
+{
+    switch (e->type) {
+    case SDL_EVENT_MOUSE_MOTION:
+        if (e->motion.windowID != SDL_GetWindowID(g_sdl_win)) break;
+        sdl_to_screen(e->motion.x, e->motion.y, &g_mouse_x, &g_mouse_y);
+        mouse_moved();
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e->button.button < 1 || e->button.button > 3) break;
+        sdl_to_screen(e->button.x, e->button.y, &g_mouse_x, &g_mouse_y);
+        mouse_button(e->button.button - 1, e->button.down);
+        break;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        uint32_t target = g_focus ? g_focus : g_active;
+        int delta = (int)(e->wheel.y * 120.0f);
+        if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) delta = -delta;
+        if (delta)
+            post_to(target, WM_MOUSEWHEEL, ((uint32_t)(uint16_t)delta << 16) | mouse_keys(),
+                    (uint32_t)(uint16_t)g_mouse_x | ((uint32_t)(uint16_t)g_mouse_y << 16));
+        break;
+    }
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        key_event(&e->key);
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        text_event(e->text.text);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        if (g_sdl_hwnd && wnd_get(g_sdl_hwnd)) set_active(g_sdl_hwnd);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (getenv("WA_KEEP_FOCUS")) break;             /* tests: stay active in the background */
+        memset(g_key_state, 0, sizeof(g_key_state));
+        set_active(0);
+        break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    case SDL_EVENT_QUIT:
+        if (!g_quit_posted && g_sdl_hwnd) {
+            g_quit_posted = 1;
+            post_to(g_sdl_hwnd, WM_SYSCOMMAND, 0xF060u, 0);
+        } else if (e->type == SDL_EVENT_QUIT || g_quit_posted++ > 3) {
+            port_log("[USER] closed by the user\n");
+            port_flush_settings();
+            exit(0);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+ * Tests: WA_INPUT="ms:action;..." plays input at times after the SDL window
+ * appears. Actions: "click X Y" / "rclick X Y" (client pixels of the SDL window),
+ * "move X Y", "key VK" (hex virtual key, pressed and released), "text STRING".
+ */
+static int g_up_button = -1;
+static unsigned g_up_vk, g_up_sc;
+static uint64_t g_up_at;
+
+static void test_input(void)
+{
+    static const char *script;
+    static int started;
+    static uint64_t t0;
+    static char *buf, *cur;
+    uint64_t now;
+    if (!started) {
+        started = 1;
+        script = getenv("WA_INPUT");
+        if (script) { buf = SDL_strdup(script); cur = buf; }
+        t0 = SDL_GetTicks();
+    }
+    now = SDL_GetTicks() - t0;
+    if (g_up_button >= 0 && now >= g_up_at) {          /* the release of a click, held ~150 ms */
+        int b = g_up_button;
+        g_up_button = -1;                               /* before: guest code may pump again */
+        mouse_button(b, 0);
+    }
+    if (g_up_vk && now >= g_up_at) {
+        SDL_KeyboardEvent k;
+        SDL_zero(k);
+        k.scancode = (SDL_Scancode)g_up_sc;
+        g_up_vk = 0;
+        key_event(&k);
+    }
+    if (!cur || !*cur) return;
+    while (cur && *cur) {
+        char *end = strchr(cur, ';'), act[16] = "";
+        unsigned long at = strtoul(cur, NULL, 10);
+        const char *a = strchr(cur, ':');
+        int x = 0, y = 0;
+        unsigned vk = 0;
+        if (at > now) return;
+        if (end) *end = 0;
+        cur = end ? end + 1 : NULL;                     /* before acting: guest code may pump again */
+        if (a) {
+            sscanf(a + 1, "%15s", act);
+            if (!strcmp(act, "click") || !strcmp(act, "rclick") || !strcmp(act, "move")) {
+                Wnd *w = wnd_get(g_sdl_hwnd);
+                int ox = 0, oy = 0;
+                sscanf(a + 1, "%*s %d %d", &x, &y);
+                if (w) wnd_client_origin(w, &ox, &oy);
+                g_mouse_x = ox + x;
+                g_mouse_y = oy + y;
+                mouse_moved();
+                if (act[0] != 'm') {
+                    g_up_button = act[0] == 'r' ? 2 : 0;
+                    mouse_button(g_up_button, 1);
+                    g_up_at = now + 150;
+                }
+            } else if (!strcmp(act, "key")) {
+                SDL_KeyboardEvent k;
+                size_t i;
+                sscanf(a + 1, "%*s %x", &vk);
+                SDL_zero(k);
+                for (i = 0; i < SDL_arraysize(g_keys); i++)
+                    if (g_keys[i].vk == vk) { k.scancode = (SDL_Scancode)g_keys[i].sc; break; }
+                k.down = true;
+                key_event(&k);
+                g_up_vk = vk;
+                g_up_sc = k.scancode;
+                g_up_at = now + 150;
+            } else if (!strcmp(act, "dump")) {
+                wnd_dump();
+            } else if (!strcmp(act, "text")) {
+                const char *t = strstr(a + 1, "text ");
+                if (t) text_event(t + 5);
+            }
+            port_log("[TEST] input %s at %lu ms\n", a + 1, at);
+        }
+    }
+}
+
+static void pump_sdl(void)
+{
+    SDL_Event e;
+    if (!g_sdl_win || cur_tid() != g_sdl_tid) return;
+    while (SDL_PollEvent(&e)) handle_event(&e);
+    test_input();
+}
+
+/* ------------------------------------------------------------------ */
+/* Getting messages                                                    */
+/* ------------------------------------------------------------------ */
+
+static int filter_ok(const QMsg *m, uint32_t hwnd, uint32_t mn, uint32_t mx)
+{
+    if ((mn || mx) && (m->msg < mn || m->msg > mx)) return 0;
+    if (!hwnd) return 1;
+    if (hwnd == 0xFFFFFFFFu) return m->hwnd == 0;
+    return m->hwnd == hwnd || wnd_is_child_of(hwnd, m->hwnd);
+}
+
+static void write_msg(uint32_t va, const QMsg *m)
+{
+    MEM32(va) = m->hwnd;
+    MEM32(va + 4) = m->msg;
+    MEM32(va + 8) = m->wp;
+    MEM32(va + 12) = m->lp;
+    MEM32(va + 16) = m->time;
+    MEM32(va + 20) = (uint32_t)m->x;
+    MEM32(va + 24) = (uint32_t)m->y;
+}
+
+/* One message for this thread, or 0. remove: PM_REMOVE. Caller holds g_mq_lock. */
+static int fetch(MsgQueue *q, QMsg *out, uint32_t hwnd, uint32_t mn, uint32_t mx, int remove)
+{
+    int i;
+    uint32_t h;
+    uint64_t now;
+
+    run_sends(q);
+    for (i = 0; i < q->count; i++) {
+        if (!filter_ok(&q->q[i], hwnd, mn, mx)) continue;
+        *out = q->q[i];
+        if (remove) {
+            q->count--;
+            memmove(q->q + i, q->q + i + 1, sizeof(QMsg) * (size_t)(q->count - i));
+        }
+        return 1;
+    }
+    if (q->quit && (!(mn || mx) || (WM_QUIT >= mn && WM_QUIT <= mx))) {
+        SDL_zero(*out);
+        out->msg = WM_QUIT;
+        out->wp = q->quit_code;
+        out->time = (uint32_t)SDL_GetTicks();
+        if (remove) q->quit = 0;
+        return 1;
+    }
+    if ((!(mn || mx) || (WM_PAINT >= mn && WM_PAINT <= mx)) &&
+        (h = wnd_find_paint(q->tid, hwnd == 0xFFFFFFFFu ? 0 : hwnd)) != 0) {
+        SDL_zero(*out);
+        out->hwnd = h;
+        out->msg = WM_PAINT;
+        out->time = (uint32_t)SDL_GetTicks();
+        out->x = g_mouse_x;
+        out->y = g_mouse_y;
+        return 1;
+    }
+    if (!(mn || mx) || (WM_TIMER >= mn && WM_TIMER <= mx)) {
+        now = SDL_GetTicks();
+        for (i = 0; i < TIMER_MAX; i++) {
+            Timer *t = &g_timers[i];
+            QMsg m;
+            if (!t->used || t->tid != q->tid || t->due > now) continue;
+            SDL_zero(m);
+            m.hwnd = t->hwnd;
+            m.msg = WM_TIMER;
+            m.wp = t->id;
+            m.lp = t->proc;
+            m.time = (uint32_t)now;
+            m.x = g_mouse_x;
+            m.y = g_mouse_y;
+            if (!filter_ok(&m, hwnd, mn, mx)) continue;
+            if (remove) t->due = now + t->elapse;
+            *out = m;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Waits up to ms for something to arrive. Caller holds g_mq_lock. */
+static void wait_for(MsgQueue *q, uint32_t ms)
+{
+    ms = next_timer_ms(q->tid, ms);
+    if (!ms) return;
+    if (q->tid == g_sdl_tid && g_sdl_win) {
+        SDL_Event e;
+        SDL_UnlockMutex(g_mq_lock);
+        if (SDL_WaitEventTimeout(&e, (Sint32)ms)) handle_event(&e);
+        SDL_LockMutex(g_mq_lock);
+    } else {
+        SDL_WaitConditionTimeout(q->cond, g_mq_lock, (Sint32)ms);
+    }
+}
+
+static int is_key_msg(uint32_t msg) { return msg >= WM_KEYDOWN && msg <= 0x0108u; }
+
+/* Get/Peek: hooks see what is taken out. 1 = got one (keyboard hooks may eat it). */
+static int get_one(uint32_t msgp, uint32_t hwnd, uint32_t mn, uint32_t mx, int remove, int wait)
+{
+    MsgQueue *q;
+    QMsg m;
+    mq_init();
+    for (;;) {
+        int got;
+        pump_sdl();
+        SDL_LockMutex(g_mq_lock);
+        q = queue_for(cur_tid());
+        got = fetch(q, &m, hwnd, mn, mx, remove);
+        if (!got && wait) wait_for(q, 50);
+        SDL_UnlockMutex(g_mq_lock);
+        if (!got) {
+            if (wait) continue;
+            return 0;
+        }
+        if (is_key_msg(m.msg)) {
+            int called;
+            if (call_hook(2, remove ? 0u : 3u, m.wp, m.lp, &called) && called && remove) continue;
+        } else if (m.msg >= WM_MOUSEMOVE && m.msg <= 0x020Du) {
+            /* WH_MOUSE with MOUSEHOOKSTRUCT {pt, hwnd, hit test, extra}. */
+            int called, eat;
+            uint32_t mh;
+            g_esp -= 20;
+            mh = g_esp;
+            MEM32(mh) = (uint32_t)m.x;
+            MEM32(mh + 4) = (uint32_t)m.y;
+            MEM32(mh + 8) = m.hwnd;
+            MEM32(mh + 12) = 1;                                         /* HTCLIENT */
+            MEM32(mh + 16) = 0;
+            eat = call_hook(7, remove ? 0u : 3u, m.msg, mh, &called) && called && remove;
+            g_esp += 20;
+            if (eat) continue;
+        }
+        write_msg(msgp, &m);
+        q->last_time = m.time;
+        q->last_x = m.x;
+        q->last_y = m.y;
+        if (remove) call_hook(3, 0, 1, msgp, NULL);                     /* WH_GETMESSAGE, PM_REMOVE */
+        return 1;
+    }
+}
+
+W32(PeekMessageA)
+{
+    RET(5, get_one(ARG(0), ARG(1), ARG(2), ARG(3), (ARG(4) & 1) != 0, 0));
+}
+
+W32(GetMessageA)
+{
+    get_one(ARG(0), ARG(1), ARG(2), ARG(3), 1, 1);
+    RET(4, MEM32(ARG(0) + 4) != WM_QUIT);
+}
+
+W32(WaitMessage)
+{
+    MsgQueue *q;
+    QMsg m;
+    mq_init();
+    for (;;) {
+        int got;
+        pump_sdl();
+        SDL_LockMutex(g_mq_lock);
+        q = queue_for(cur_tid());
+        got = fetch(q, &m, 0, 0, 0, 0);
+        if (!got) wait_for(q, 50);
+        SDL_UnlockMutex(g_mq_lock);
+        if (got) RET(0, 1);
+    }
+}
+
+W32(GetQueueStatus)
+{
+    MsgQueue *q;
+    uint32_t r = 0;
+    mq_init();
+    pump_sdl();
+    SDL_LockMutex(g_mq_lock);
+    q = queue_for(cur_tid());
+    if (q->count) r |= 0x08u;                           /* QS_POSTMESSAGE (input is mixed in) */
+    if (q->sends) r |= 0x40u;                           /* QS_SENDMESSAGE */
+    if (next_timer_ms(q->tid, 1) == 0) r |= 0x10u;      /* QS_TIMER */
+    SDL_UnlockMutex(g_mq_lock);
+    if (wnd_find_paint(cur_tid(), 0)) r |= 0x20u;       /* QS_PAINT */
+    r &= ARG(0);
+    RET(1, (r << 16) | r);
+}
+
+uint32_t msg_dispatch(uint32_t m)
+{
+    uint32_t hwnd = MEM32(m), msg = MEM32(m + 4), r;
+    Wnd *w;
+    if (msg == WM_TIMER && MEM32(m + 12) && timer_proc_known(MEM32(m + 12))) {
+        uint32_t a[4] = { hwnd, WM_TIMER, MEM32(m + 8), (uint32_t)SDL_GetTicks() };
+        guest_call(MEM32(m + 12), 4, a);
+        return 0;
+    }
+    w = wnd_get(hwnd);
+    if (!w) return 0;
+    r = call_wndproc(w->wndproc, hwnd, msg, MEM32(m + 8), MEM32(m + 12));
+    if (msg == WM_PAINT && (w = wnd_get(hwnd)) && w->invalid) w->invalid = 0;   /* no BeginPaint */
+    return r;
+}
+
+W32(DispatchMessageA) { RET(1, msg_dispatch(ARG(0))); }
+
+/* WM_CHAR for the keys SDL gives no text for; printable text comes from SDL text input. */
+int msg_translate(uint32_t m)
+{
+    uint32_t msg = MEM32(m + 4), vk = MEM32(m + 8), ch = 0;
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return 0;
+    switch (vk) {
+    case 0x0D: case 0x08: case 0x09: case 0x1B: ch = vk; break;
+    default:
+        if ((g_key_state[0x11] & 0x80) && !(g_key_state[0x12] & 0x80) && vk >= 'A' && vk <= 'Z')
+            ch = vk - 'A' + 1;                          /* Ctrl+letter */
+        break;
+    }
+    if (!ch) return 0;
+    mq_init();
+    SDL_LockMutex(g_mq_lock);
+    enqueue(queue_for(cur_tid()), MEM32(m), msg == WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, ch, MEM32(m + 12), 1);
+    SDL_UnlockMutex(g_mq_lock);
+    return 1;
+}
+
+W32(TranslateMessage) { RET(1, msg_translate(ARG(0))); }
+
+static void post_quit_again(uint32_t code)
+{
+    MsgQueue *q;
+    SDL_LockMutex(g_mq_lock);
+    q = queue_for(cur_tid());
+    q->quit = 1;
+    q->quit_code = code;
+    SDL_UnlockMutex(g_mq_lock);
+}
+
+/* For modal loops: 1 = got one into msgp (WM_QUIT included: 0 after it is put back). */
+int msg_get(uint32_t msgp)
+{
+    get_one(msgp, 0, 0, 0, 1, 1);
+    if (MEM32(msgp + 4) == WM_QUIT) {
+        post_quit_again(MEM32(msgp + 8));
+        return 0;
+    }
+    return 1;
+}
+
+/* ---- the session is never locked ---- */
+W32(OpenInputDesktop) { RET(3, 0x00B00001u); }
+W32(CloseDesktop) { RET(1, 1); }
+W32(MessageBeep) { RET(1, 1); }
+
+const W32Export w32_user32_exports_message[] = {
+    X(SetTimer, 4), X(KillTimer, 2),
+    X(SetFocus, 1), X(GetFocus, 0), X(SetActiveWindow, 1), X(GetActiveWindow, 0),
+    X(GetForegroundWindow, 0), X(SetForegroundWindow, 1), X(SetCapture, 1), X(GetCapture, 0),
+    X(ReleaseCapture, 0), X(ClipCursor, 1),
+    X(DefWindowProcA, 4), X(CallWindowProcA, 5), X(SendMessageA, 4), X(PostMessageA, 4),
+    X(PostThreadMessageA, 4), X(PostQuitMessage, 1), X(InSendMessage, 0),
+    X(MapVirtualKeyA, 2), X(VkKeyScanA, 1), X(GetAsyncKeyState, 1),
+    X(PeekMessageA, 5), X(GetMessageA, 4), X(WaitMessage, 0), X(GetQueueStatus, 1),
+    X(DispatchMessageA, 1), X(TranslateMessage, 1),
+    X(OpenInputDesktop, 3), X(CloseDesktop, 1), X(MessageBeep, 1),
+    XEND
+};

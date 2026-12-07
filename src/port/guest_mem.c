@@ -308,3 +308,10 @@ uint32_t guest_strdup(const char *s)
     memcpy(G2H(p), s, n);
     return p;
 }
+
+uint32_t guest_heap_strdup(const char *s)
+{
+    uint32_t n = (uint32_t)strlen(s) + 1, p = guest_malloc(n, 0);
+    if (p) memcpy(G2H(p), s, n);
+    return p;
+}

@@ -4,15 +4,16 @@
 
 #include <SDL3/SDL.h>
 
-#include "w32.h"
+#include "user.h"
 #include "gdi.h"
+#include "../port/files.h"
 
 /* ---- registered names: window messages and clipboard formats share 0xC000+ ---- */
 #define ATOM_MAX 256
 static char *g_atom_names[ATOM_MAX];
 static int g_natoms;
 
-static uint32_t register_name(const char *name)
+uint32_t user_register_name(const char *name)
 {
     int i;
     for (i = 0; i < g_natoms; i++)
@@ -22,8 +23,8 @@ static uint32_t register_name(const char *name)
     return 0xC000u + (uint32_t)g_natoms++;
 }
 
-W32(RegisterWindowMessageA) { RET(1, register_name(ARGS(0))); }
-W32(RegisterClipboardFormatA) { RET(1, register_name(ARGS(0))); }
+W32(RegisterWindowMessageA) { RET(1, user_register_name(ARGS(0))); }
+W32(RegisterClipboardFormatA) { RET(1, user_register_name(ARGS(0))); }
 
 /* ---- the screen ---- */
 
@@ -142,29 +143,77 @@ static uint32_t load_cursor_icon(uint32_t inst, uint32_t name, int kind)
 W32(LoadCursorA) { RET(2, load_cursor_icon(ARG(0), ARG(1), GDI_CURSOR)); }
 W32(LoadIconA) { RET(2, load_cursor_icon(ARG(0), ARG(1), GDI_ICON)); }
 
+uint32_t gdi_packed_bits(uint32_t bmi);
+
+/* A bitmap resource (packed DIB) or a .bmp file. */
+static uint32_t load_bitmap(uint32_t name, uint32_t flags)
+{
+    uint32_t size, data, hb;
+    int dib = (flags & 0x2000u) != 0;                       /* LR_CREATEDIBSECTION */
+    if (flags & 0x10u) {                                    /* LR_LOADFROMFILE */
+        char gabs[GPATH_MAX], host[GPATH_MAX];
+        size_t n = 0;
+        uint8_t *f;
+        if (!path_guest_abs(GSTR(name), gabs, sizeof(gabs)) || !path_lookup(gabs, host, sizeof(host)) ||
+            !(f = (uint8_t *)SDL_LoadFile(host, &n)) || n < 54 || f[0] != 'B' || f[1] != 'M') {
+            port_log("[USER] LoadImageA: no bitmap file %s\n", GSTR(name));
+            set_last_error(2);
+            return 0;
+        }
+        data = guest_malloc((uint32_t)n, 0);
+        memcpy(G2H(data), f, n);
+        SDL_free(f);
+        hb = gdi_bitmap_from_info(data + 14, data + MEM32(data + 10), dib);
+        guest_free(data);
+        return hb;
+    }
+    data = pe_find_resource(RT_BITMAP, name, 0, &size);
+    if (!data) {
+        if (name > 0xFFFF) port_log("[USER] no bitmap resource %s\n", GSTR(name));
+        else port_log("[USER] no bitmap resource #%u\n", name);
+        set_last_error(1812);
+        return 0;
+    }
+    return gdi_bitmap_from_info(data, gdi_packed_bits(data), dib);
+}
+
+W32(LoadBitmapA) { RET(2, load_bitmap(ARG(1), 0)); }
+
 /* LoadImageA(inst, name, type, cx, cy, flags) */
 W32(LoadImageA)
 {
     switch (ARG(2)) {
+    case 0: RET(6, load_bitmap(ARG(1), ARG(5)));
     case 1: RET(6, load_cursor_icon(ARG(0), ARG(1), GDI_ICON));
     case 2: RET(6, load_cursor_icon(ARG(0), ARG(1), GDI_CURSOR));
     default:
-        port_fatal("[USER] LoadImageA type %u is not implemented yet\n", ARG(2));
+        port_log("[USER] LoadImageA type %u not supported\n", ARG(2));
+        RET(6, 0);
     }
 }
 
 W32(DestroyIcon) { RET(1, 1); }
 
+/* The cursor: shown when the count is >= 0 and one is set (as SDL's own arrow for now). */
+static void cursor_update(void)
+{
+    if (!user_sdl_window()) return;
+    if (g_cursor_show >= 0 && g_cursor_cur) SDL_ShowCursor(); else SDL_HideCursor();
+}
+
+void user_set_cursor(uint32_t h) { g_cursor_cur = h; cursor_update(); }
+
 W32(SetCursor)
 {
     uint32_t prev = g_cursor_cur;
-    g_cursor_cur = ARG(0);
+    user_set_cursor(ARG(0));
     RET(1, prev);
 }
 
 W32(ShowCursor)
 {
     g_cursor_show += ARG(0) ? 1 : -1;
+    cursor_update();
     RET(1, (uint32_t)g_cursor_show);
 }
 
@@ -174,16 +223,7 @@ W32(ReleaseDC) { gdi_dc_free(ARG(1)); RET(2, 1); }
 
 /* ---- rectangles: RECT = left, top, right, bottom (int32) ---- */
 
-#define RL(va) (*(int32_t *)G2H(va))
-#define RT_(va) (*(int32_t *)G2H((va) + 4))
-#define RR(va) (*(int32_t *)G2H((va) + 8))
-#define RB(va) (*(int32_t *)G2H((va) + 12))
-
 static int rect_empty(uint32_t r) { return RR(r) <= RL(r) || RB(r) <= RT_(r); }
-static void rect_set(uint32_t r, int32_t l, int32_t t, int32_t rr, int32_t b)
-{
-    RL(r) = l; RT_(r) = t; RR(r) = rr; RB(r) = b;
-}
 
 W32(SetRect) { rect_set(ARG(0), (int32_t)ARG(1), (int32_t)ARG(2), (int32_t)ARG(3), (int32_t)ARG(4)); RET(5, 1); }
 W32(SetRectEmpty) { rect_set(ARG(0), 0, 0, 0, 0); RET(1, 1); }
@@ -235,13 +275,13 @@ W32(SubtractRect)
     RET(3, !rect_empty(d));
 }
 
-/* ---- input state (phase 3 fills these from SDL) ---- */
+/* ---- input state (message.c fills these from SDL) ---- */
 
-static int32_t g_mouse_x, g_mouse_y;
-static uint8_t g_key_state[256];
+int32_t g_mouse_x, g_mouse_y;
+uint8_t g_key_state[256];
 
 W32(GetCursorPos) { MEM32(ARG(0)) = (uint32_t)g_mouse_x; MEM32(ARG(0) + 4) = (uint32_t)g_mouse_y; RET(1, 1); }
-W32(SetCursorPos) { g_mouse_x = (int32_t)ARG(0); g_mouse_y = (int32_t)ARG(1); RET(2, 1); }
+W32(SetCursorPos) { user_warp_mouse((int32_t)ARG(0), (int32_t)ARG(1)); RET(2, 1); }
 W32(GetKeyState) { RET(1, (uint32_t)(int16_t)((g_key_state[ARG(0) & 255] & 0x80 ? 0x8000 : 0) | (g_key_state[ARG(0) & 255] & 1))); }
 W32(GetKeyboardState) { memcpy(ARGP(0), g_key_state, 256); RET(1, 1); }
 W32(SetKeyboardState) { memcpy(g_key_state, ARGP(0), 256); RET(1, 1); }
@@ -316,142 +356,6 @@ W32(EnumDisplaySettingsA)
 
 W32(ChangeDisplaySettingsA) { RET(2, 0); }   /* DISP_CHANGE_SUCCESSFUL; fullscreen is ours */
 
-/* ---- window classes ---- */
-
-typedef struct {
-    uint32_t atom;
-    char name[128];
-    uint32_t style, wndproc, cls_extra, wnd_extra, inst, icon, cursor, brush, menu;
-} WndClass;
-
-#define CLASS_MAX 64
-static WndClass g_classes[CLASS_MAX];
-static int g_nclasses;
-
-static WndClass *class_find(uint32_t name_or_atom)
-{
-    int i;
-    for (i = 0; i < g_nclasses; i++) {
-        if (name_or_atom <= 0xFFFF ? g_classes[i].atom == name_or_atom
-                                   : !SDL_strcasecmp(g_classes[i].name, GSTR(name_or_atom)))
-            return &g_classes[i];
-    }
-    return NULL;
-}
-
-static uint32_t class_register(uint32_t wc, int ex)
-{
-    /* WNDCLASSA starts at style; WNDCLASSEXA has cbSize first and hIconSm last. */
-    uint32_t p = wc + (ex ? 4u : 0u), name = MEM32(p + 36);
-    WndClass *c = class_find(name);
-    if (c) { set_last_error(1410); return 0; }   /* ERROR_CLASS_ALREADY_EXISTS */
-    if (g_nclasses == CLASS_MAX) port_fatal("[USER] too many window classes\n");
-    c = &g_classes[g_nclasses++];
-    memset(c, 0, sizeof(*c));
-    c->style = MEM32(p);
-    c->wndproc = MEM32(p + 4);
-    c->cls_extra = MEM32(p + 8);
-    c->wnd_extra = MEM32(p + 12);
-    c->inst = MEM32(p + 16);
-    c->icon = MEM32(p + 20);
-    c->cursor = MEM32(p + 24);
-    c->brush = MEM32(p + 28);
-    c->menu = MEM32(p + 32);
-    c->atom = 0xC100u + (uint32_t)(g_nclasses - 1);
-    snprintf(c->name, sizeof(c->name), "%s", name > 0xFFFF ? GSTR(name) : "#atom");
-    if (w32_trace) port_log("[USER] class %s wndproc %08X\n", c->name, c->wndproc);
-    return c->atom;
-}
-
-W32(RegisterClassA) { RET(1, class_register(ARG(0), 0)); }
-
-static int class_info(uint32_t name, uint32_t out, int ex)
-{
-    WndClass *c = class_find(name);
-    uint32_t p = out + (ex ? 4u : 0u);
-    if (!c) { set_last_error(1411); return 0; }  /* ERROR_CLASS_DOES_NOT_EXIST */
-    MEM32(p) = c->style;
-    MEM32(p + 4) = c->wndproc;
-    MEM32(p + 8) = c->cls_extra;
-    MEM32(p + 12) = c->wnd_extra;
-    MEM32(p + 16) = c->inst;
-    MEM32(p + 20) = c->icon;
-    MEM32(p + 24) = c->cursor;
-    MEM32(p + 28) = c->brush;
-    MEM32(p + 32) = c->menu;
-    MEM32(p + 36) = name;
-    if (ex) MEM32(p + 40) = 0;
-    return (int)c->atom;
-}
-
-W32(GetClassInfoA) { RET(3, class_info(ARG(1), ARG(2), 0) != 0); }
-W32(GetClassInfoExA) { RET(3, (uint32_t)class_info(ARG(1), ARG(2), 1)); }
-
-W32(UnregisterClassA)
-{
-    WndClass *c = class_find(ARG(0));
-    if (!c) RET(2, 0);
-    *c = g_classes[--g_nclasses];
-    RET(2, 1);
-}
-
-/* ---- windows that do not exist yet ---- */
-
-W32(FindWindowA)
-{
-    if (w32_trace) port_log("[USER] FindWindowA(%s, %s) -> none\n", ARG(0) > 0xFFFF ? ARGS(0) : "#",
-                            ARG(1) ? ARGS(1) : "-");
-    RET(2, 0);
-}
-W32(FindWindowExA) { RET(4, 0); }
-W32(GetDesktopWindow) { RET(0, 0x00010010u); }
-W32(GetActiveWindow) { RET(0, 0); }
-W32(GetForegroundWindow) { RET(0, 0); }
-W32(GetFocus) { RET(0, 0); }
-W32(GetCapture) { RET(0, 0); }
-
-/* Only the desktop exists so far. */
-#define HWND_DESKTOP_ 0x00010010u
-static int is_desktop(uint32_t h) { return h == HWND_DESKTOP_; }
-static void no_window(const char *fn, uint32_t h)
-{
-    if (h && !is_desktop(h)) port_fatal("[USER] %s on window %08X: windows do not exist yet\n", fn, h);
-}
-W32(GetParent) { no_window("GetParent", ARG(0)); RET(1, 0); }
-W32(IsWindow) { RET(1, is_desktop(ARG(0))); }
-W32(IsWindowEnabled) { no_window("IsWindowEnabled", ARG(0)); RET(1, 1); }
-W32(IsWindowVisible) { no_window("IsWindowVisible", ARG(0)); RET(1, 1); }
-W32(IsIconic) { no_window("IsIconic", ARG(0)); RET(1, 0); }
-W32(EnableWindow) { no_window("EnableWindow", ARG(0)); RET(2, 0); }
-W32(GetLastActivePopup) { RET(1, ARG(0)); }
-W32(GetWindowThreadProcessId)
-{
-    no_window("GetWindowThreadProcessId", ARG(0));
-    if (ARG(1)) MEM32(ARG(1)) = MEM32(g_fs_base + TIB_PID);
-    RET(2, MEM32(g_fs_base + TIB_TID));
-}
-W32(GetWindowLongA)
-{
-    no_window("GetWindowLongA", ARG(0));
-    RET(2, (int32_t)ARG(1) == -16 ? 0x96000000u : 0u);   /* GWL_STYLE: popup, visible, clip */
-}
-W32(GetWindowRect)
-{
-    int w, h;
-    no_window("GetWindowRect", ARG(0));
-    w32_screen_size(&w, &h);
-    rect_set(ARG(1), 0, 0, w, h);
-    RET(2, 1);
-}
-W32(GetClientRect)
-{
-    int w, h;
-    no_window("GetClientRect", ARG(0));
-    w32_screen_size(&w, &h);
-    rect_set(ARG(1), 0, 0, w, h);
-    RET(2, 1);
-}
-
 /* Frame sizes for a style, as classic Windows 10 metrics. */
 static void adjust_rect(uint32_t r, uint32_t style, int menu, uint32_t ex)
 {
@@ -467,25 +371,97 @@ static void adjust_rect(uint32_t r, uint32_t style, int menu, uint32_t ex)
 W32(AdjustWindowRect) { adjust_rect(ARG(0), ARG(1), ARG(2) != 0, 0); RET(3, 1); }
 W32(AdjustWindowRectEx) { adjust_rect(ARG(0), ARG(1), ARG(2) != 0, ARG(3)); RET(4, 1); }
 
-/* Dialogs: the same phase 2 stop as CreateWindowExA. */
-W32(CreateDialogIndirectParamA)
+/* ---- monitors: one, the desktop ---- */
+
+#define HMONITOR_PRIMARY 0x00C00001u
+W32(MonitorFromRect) { RET(2, HMONITOR_PRIMARY); }
+W32(MonitorFromWindow) { RET(2, HMONITOR_PRIMARY); }
+W32(MonitorFromPoint) { RET(3, HMONITOR_PRIMARY); }
+
+/* MONITORINFO(EX)A: cbSize, rcMonitor, rcWork, dwFlags[, szDevice[32]]. */
+W32(GetMonitorInfoA)
 {
-    uint32_t t = ARG(1);
-    port_fatal("[USER] CreateDialogIndirectParamA(inst %08X, template %08X style %08X, %d items, "
-               "%dx%d, parent %08X, proc %08X) from 0x%08X: phase 2 reached the first window\n",
-               ARG(0), t, MEM32(t), MEM16(t + 8), MEM16(t + 14), MEM16(t + 16), ARG(2), ARG(3),
-               MEM32(g_esp));
+    uint32_t mi = ARG(1);
+    int w, h;
+    w32_screen_size(&w, &h);
+    rect_set(mi + 4, 0, 0, w, h);
+    rect_set(mi + 20, 0, 0, w, h - 40);
+    MEM32(mi + 36) = 1;                                 /* MONITORINFOF_PRIMARY */
+    if (MEM32(mi) >= 72) snprintf((char *)G2H(mi + 40), 32, "\\\\.\\DISPLAY1");
+    RET(2, 1);
 }
-W32(CreateDialogParamA)
+
+W32(FlashWindowEx) { RET(1, 0); }
+W32(GetDoubleClickTime) { RET(0, 500); }
+
+/* ---- characters (code page 1252) ---- */
+
+uint8_t cp1252_upper(uint8_t c)
 {
-    port_fatal("[USER] CreateDialogParamA(res %08X, parent %08X) from 0x%08X: phase 2 reached the first window\n",
-               ARG(1), ARG(2), MEM32(g_esp));
+    if ((c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7)) return (uint8_t)(c - 0x20);
+    return c;
 }
-W32(DialogBoxParamA)
+uint8_t cp1252_lower(uint8_t c)
 {
-    port_fatal("[USER] DialogBoxParamA(res %08X, parent %08X) from 0x%08X: phase 2 reached the first window\n",
-               ARG(1), ARG(2), MEM32(g_esp));
+    if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7)) return (uint8_t)(c + 0x20);
+    return c;
 }
+
+W32(CharUpperA)
+{
+    uint32_t p = ARG(0);
+    if (p <= 0xFFFF) RET(1, cp1252_upper((uint8_t)p));
+    for (; MEM8(p); p++) MEM8(p) = cp1252_upper(MEM8(p));
+    RET(1, ARG(0));
+}
+W32(CharLowerA)
+{
+    uint32_t p = ARG(0);
+    if (p <= 0xFFFF) RET(1, cp1252_lower((uint8_t)p));
+    for (; MEM8(p); p++) MEM8(p) = cp1252_lower(MEM8(p));
+    RET(1, ARG(0));
+}
+W32(CharNextA) { RET(1, MEM8(ARG(0)) ? ARG(0) + 1 : ARG(0)); }
+W32(CharPrevA) { RET(2, ARG(1) > ARG(0) ? ARG(1) - 1 : ARG(0)); }
+
+/* wsprintfA: %[-][0][width][.prec][l|h]{d,i,u,x,X,c,s,%} into a 1024-byte buffer. */
+static uint32_t guest_wsprintf(uint32_t out, uint32_t fmt, uint32_t ap)
+{
+    char buf[1024], spec[16];
+    size_t n = 0;
+    uint32_t f = fmt;
+    while (MEM8(f) && n < sizeof(buf) - 1) {
+        char c = (char)MEM8(f++);
+        size_t sl = 0;
+        if (c != '%') { buf[n++] = c; continue; }
+        spec[sl++] = '%';
+        while (strchr("-0# ", (char)MEM8(f)) && MEM8(f) && sl < 6) spec[sl++] = (char)MEM8(f++);
+        while (MEM8(f) >= '0' && MEM8(f) <= '9' && sl < 10) spec[sl++] = (char)MEM8(f++);
+        if (MEM8(f) == '.') {
+            spec[sl++] = (char)MEM8(f++);
+            while (MEM8(f) >= '0' && MEM8(f) <= '9' && sl < 13) spec[sl++] = (char)MEM8(f++);
+        }
+        while (MEM8(f) == 'l' || MEM8(f) == 'h') f++;
+        c = (char)MEM8(f++);
+        if (!c) break;
+        spec[sl++] = c;
+        spec[sl] = 0;
+        switch (c) {
+        case 'd': case 'i': n += (size_t)snprintf(buf + n, sizeof(buf) - n, spec, (int32_t)MEM32(ap)); ap += 4; break;
+        case 'u': case 'x': case 'X': n += (size_t)snprintf(buf + n, sizeof(buf) - n, spec, MEM32(ap)); ap += 4; break;
+        case 'c': n += (size_t)snprintf(buf + n, sizeof(buf) - n, spec, (int)(uint8_t)MEM32(ap)); ap += 4; break;
+        case 's': n += (size_t)snprintf(buf + n, sizeof(buf) - n, spec, MEM32(ap) ? GSTR(MEM32(ap)) : "(null)"); ap += 4; break;
+        default: buf[n++] = c; break;
+        }
+        if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
+    }
+    buf[n] = 0;
+    memcpy(G2H(out), buf, n + 1);
+    return (uint32_t)n;
+}
+
+W32(wsprintfA) { RET_C(guest_wsprintf(ARG(0), ARG(1), g_esp + 12)); }
+W32(wvsprintfA) { RET(3, guest_wsprintf(ARG(0), ARG(1), ARG(2))); }
 
 /* ---- message boxes: logged; shown only with WA_MSGBOX=1 (tests run unattended) ---- */
 
@@ -508,66 +484,19 @@ W32(MessageBoxA)
     RET(4, r);
 }
 
-/* ---- hooks: MFC uses WH_MSGFILTER (-1) and WH_CBT (5, to subclass new windows) ---- */
-
-#define HOOK_MAX 32
-typedef struct { int id; uint32_t proc, tid; } Hook;
-static Hook g_hooks[HOOK_MAX];
-
-W32(SetWindowsHookExA)
-{
-    int i;
-    for (i = 0; i < HOOK_MAX; i++)
-        if (!g_hooks[i].proc) {
-            g_hooks[i].id = (int)ARG(0);
-            g_hooks[i].proc = ARG(1);
-            g_hooks[i].tid = ARG(3);
-            if (w32_trace) port_log("[USER] hook %d proc %08X\n", g_hooks[i].id, ARG(1));
-            RET(4, 0x00A00000u + (uint32_t)i);
-        }
-    port_fatal("[USER] too many hooks\n");
-}
-
-W32(UnhookWindowsHookEx)
-{
-    uint32_t i = ARG(0) - 0x00A00000u;
-    if (i >= HOOK_MAX || !g_hooks[i].proc) RET(1, 0);
-    g_hooks[i].proc = 0;
-    RET(1, 1);
-}
-
-/* The next hook in the chain: we run one hook per id, so there is none. */
-W32(CallNextHookEx) { RET(4, 0); }
-
-/* ---- windows (phase 2 stops at the first one) ---- */
-
-W32(CreateWindowExA)
-{
-    port_fatal("[USER] CreateWindowExA(ex %08X, class %s, title \"%s\", style %08X, %d,%d %dx%d, "
-               "parent %08X, menu %08X, inst %08X, param %08X) from 0x%08X: phase 2 reached it\n",
-               ARG(0), ARG(1) > 0xFFFF ? ARGS(1) : "#atom", ARG(2) ? ARGS(2) : "", ARG(3),
-               (int)ARG(4), (int)ARG(5), (int)ARG(6), (int)ARG(7), ARG(8), ARG(9), ARG(10), ARG(11),
-               MEM32(g_esp));
-}
-
 const W32Export w32_user32_exports[] = {
     X(RegisterWindowMessageA, 1), X(RegisterClipboardFormatA, 1), X(GetSystemMetrics, 1),
     X(GetDC, 1), X(GetWindowDC, 1), X(ReleaseDC, 2), X(GetSysColor, 1), X(GetSysColorBrush, 1),
-    X(LoadCursorA, 2), X(LoadIconA, 2), X(LoadImageA, 6), X(DestroyIcon, 1), X(SetCursor, 1),
+    X(LoadCursorA, 2), X(LoadIconA, 2), X(LoadImageA, 6), X(LoadBitmapA, 2), X(DestroyIcon, 1), X(SetCursor, 1),
     X(ShowCursor, 1),
     X(SetRect, 5), X(SetRectEmpty, 1), X(CopyRect, 2), X(EqualRect, 2), X(OffsetRect, 3),
     X(InflateRect, 3), X(PtInRect, 3), X(IntersectRect, 3), X(SubtractRect, 3),
     X(GetCursorPos, 1), X(SetCursorPos, 2), X(GetKeyState, 1), X(GetKeyboardState, 1),
     X(SetKeyboardState, 1), X(GetKeyboardLayout, 1), X(GetMessageTime, 0), X(GetMessagePos, 0),
     X(SystemParametersInfoA, 4), X(EnumDisplaySettingsA, 3), X(ChangeDisplaySettingsA, 2),
-    X(RegisterClassA, 1), X(GetClassInfoA, 3), X(GetClassInfoExA, 3), X(UnregisterClassA, 2),
-    X(FindWindowA, 2), X(FindWindowExA, 4), X(GetDesktopWindow, 0), X(GetActiveWindow, 0),
-    X(GetForegroundWindow, 0), X(GetFocus, 0), X(GetCapture, 0),
-    X(GetParent, 1), X(IsWindow, 1), X(IsWindowEnabled, 1), X(IsWindowVisible, 1), X(IsIconic, 1),
-    X(EnableWindow, 2), X(GetLastActivePopup, 1), X(GetWindowThreadProcessId, 2),
-    X(GetWindowLongA, 2), X(GetWindowRect, 2), X(GetClientRect, 2),
-    X(AdjustWindowRect, 3), X(AdjustWindowRectEx, 4), X(CreateDialogIndirectParamA, 5), X(CreateDialogParamA, 5), X(DialogBoxParamA, 5),
-    X(MessageBoxA, 4), X(SetWindowsHookExA, 4), X(UnhookWindowsHookEx, 1), X(CallNextHookEx, 4),
-    X(CreateWindowExA, 12),
+    X(AdjustWindowRect, 3), X(AdjustWindowRectEx, 4), X(MessageBoxA, 4),
+    X(MonitorFromRect, 2), X(MonitorFromWindow, 2), X(MonitorFromPoint, 3), X(GetMonitorInfoA, 2),
+    X(FlashWindowEx, 1), X(GetDoubleClickTime, 0), X(CharUpperA, 1), X(CharLowerA, 1),
+    X(CharNextA, 1), X(CharPrevA, 2), { "wsprintfA", 0, 0xFF, w_wsprintfA }, X(wvsprintfA, 3),
     XEND
 };
