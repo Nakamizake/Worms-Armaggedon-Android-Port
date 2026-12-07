@@ -85,6 +85,59 @@ int main(int argc, char **argv)
         freebmp(bmp);
         return 0;
     }
-    fprintf(stderr, "usage: lmbref enc <w> <h> <in.raw> <out.lmb> | dec <in.lmb> <out.raw>\n");
+    if (argc == 8 && !strcmp(argv[1], "cres")) {
+        /* cres <w> <h> <in.bgr> <pal.bin> <flags hex> <out.raw8>: a 24-bit image (BGR rows
+           top-down, (w*3+3)&~3 bytes a row) through L_ColorResBitmap to 8 bits with a
+           256-entry RGBQUAD palette, as WA does for a colour map's preview. */
+        typedef int(__stdcall *ColorRes)(void *, void *, int, unsigned, RGBQUAD *, unsigned, void *, void *);
+        ColorRes cres = (ColorRes)need(krn, 108);
+        static BYTE dst[4096];
+        static RGBQUAD pal[256];
+        int w = atoi(argv[2]), h = atoi(argv[3]), stride = (w * 3 + 3) & ~3, y, r, ostride;
+        unsigned flags = (unsigned)strtoul(argv[6], NULL, 16);
+        BYTE *raw = malloc((size_t)stride * h), *bits = malloc((size_t)stride * h), *obits;
+        BITMAPINFOHEADER bi = { 0 }, *bh;
+        HGLOBAL g;
+        FILE *f = fopen(argv[4], "rb");
+        if (!f || fread(raw, stride, h, f) != (size_t)h) { fprintf(stderr, "short input\n"); return 1; }
+        fclose(f);
+        f = fopen(argv[5], "rb");
+        if (!f || fread(pal, 4, 256, f) != 256) { fprintf(stderr, "short palette\n"); return 1; }
+        fclose(f);
+        for (y = 0; y < h; y++) memcpy(bits + (size_t)(h - 1 - y) * stride, raw + (size_t)y * stride, stride);
+        bi.biSize = 40; bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = 24;
+        r = from(bmp, (BITMAPINFO *)&bi, bits);
+        if (r != 1) { fprintf(stderr, "L_ConvertFromDIB %d\n", r); return 1; }
+        r = cres(bmp, dst, 8, flags, pal, 256, NULL, NULL);
+        if (r != 1) { fprintf(stderr, "L_ColorResBitmap %d\n", r); return 1; }
+        g = to(dst);
+        bh = GlobalLock(g);
+        ostride = (bh->biWidth * bh->biBitCount + 31) / 32 * 4;
+        obits = (BYTE *)bh + bh->biSize + 4 * (bh->biClrUsed ? bh->biClrUsed : 1u << bh->biBitCount);
+        printf("%ld x %ld, %d bpp, %lu colours, pal[0] %08lX pal[160] %08lX\n", (long)bh->biWidth,
+               (long)bh->biHeight, bh->biBitCount, (unsigned long)bh->biClrUsed,
+               ((DWORD *)((BYTE *)bh + bh->biSize))[0], ((DWORD *)((BYTE *)bh + bh->biSize))[160]);
+        f = fopen(argv[7], "wb");
+        for (y = 0; y < h; y++) fwrite(obits + (size_t)(bh->biHeight < 0 ? y : h - 1 - y) * ostride, w, 1, f);
+        fclose(f);
+        {   /* the result's own palette, beside the bits: <out>.pal */
+            char pn[MAX_PATH];
+            snprintf(pn, sizeof(pn), "%s.pal", argv[7]);
+            f = fopen(pn, "wb");
+            fwrite((BYTE *)bh + bh->biSize, 4, bh->biClrUsed ? bh->biClrUsed : 256, f);
+            fclose(f);
+            snprintf(pn, sizeof(pn), "%s.upal", argv[7]);      /* the caller's palette afterwards */
+            f = fopen(pn, "wb");
+            fwrite(pal, 4, 256, f);
+            fclose(f);
+        }
+        GlobalUnlock(g);
+        GlobalFree(g);
+        freebmp(bmp);
+        freebmp(dst);
+        return 0;
+    }
+    fprintf(stderr, "usage: lmbref enc <w> <h> <in.raw> <out.lmb> | dec <in.lmb> <out.raw>\n"
+                    "       lmbref cres <w> <h> <in.bgr> <pal.bin> <flags hex> <out.raw8>\n");
     return 1;
 }

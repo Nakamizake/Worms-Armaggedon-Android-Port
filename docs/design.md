@@ -290,4 +290,11 @@ gets the map thumbnail, both mark ready and the host starts. Their replays give 
   a negative size 0, we did not; WA sized a surface from it and MFC threw a memory
   exception). With the clamp the port fetches the server list over HTTP
   (wormnet1.team17.com:80), logs in over IRC (port 6667) and lists channels and players.
-  Open: joining a channel, hosting and joining games there (user test).
+  Joining a stranger's room with a colour map stopped at `L_ColorResBitmap`: the joiner
+  gets the map's preview as a 240x87 24-bit DIB and LEAD reduces it to 8 bits into WA's
+  lobby palette (flag 2; entries with rgbReserved = 2 are free, LEAD fills them with the
+  image's colours in 5-bit steps and writes them back; flag 0x10000 dithers). Display only,
+  so `src/host/colorres.c` does its own version: free entries by count x distance^2 over a
+  5-bit histogram, Floyd-Steinberg to the nearest entry. `tools/lmbref` (`cres`) runs the real
+  call, `crestest` ours: about 30% of pixels identical, lower colour error than LEAD's.
+  Open: a game in a WormNET room (user test).
