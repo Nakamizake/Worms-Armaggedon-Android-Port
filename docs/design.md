@@ -124,7 +124,10 @@ host stays as the reference build.
   our mixer feeds one SDL audio stream. WINMM multimedia timers run on a host thread.
 - WSOCK32 / WS2_32: host sockets, guest-memory hostent/fd_set translation, WSAAsyncSelect
   through a poller thread that posts the window messages. WinInet: a small HTTP client for
-  WormNET lists. steam_api: absent (SteamAPI_Init fails), check WA runs without it.
+  WormNET lists. steam_api: the Steam build quits when SteamAPI_Init fails, so our steam_api
+  succeeds and hands out guest objects whose vtables are host bridges (ISteamApps 6
+  BIsSubscribedApp = true, ISteamUtils 10 SetOverlayNotificationPosition); any other slot stops
+  with its interface and index.
 - LeadTools (image loading, 10 ordinals): find what calls them; reimplement with stb_image or
   lift the DLLs into guest space.
 
@@ -148,3 +151,25 @@ host stays as the reference build.
 5. Sockets + WinInet: LAN game against the original WA.exe on the PC; WormNET.
 6. Android: NDK build, APK (game data installed into app storage on first run), run on the phone.
 7. Controls: touch overlay, gamepad, soft keyboard.
+
+### Phase 2 result (2026-12-07)
+The portable host (`port/CMakeLists.txt`, build dir `build64`, MSYS2 clang64 + SDL3; iterate
+with `tools/port_iter.sh`) runs WA.exe from the CRT entry through the CRT and MFC start-up,
+the registry and win.ini reads, the writable-folder test and Steam start-up, up to the main
+frame's `CreateWindowExA` ("Worms Armageddon", class `Afx:00400000:0:...`, style 0x90CA0000,
+646x509), where it stops by design.
+- `src/port/`: guest memory and heap, PE loader, bridges, CPU state, threads/TIBs, AI coroutine
+  (host thread handoff), settings store (`<data>/registry.reg`, `<data>/win.ini`), paths.
+- Paths: `C:\WA` is the game folder. Writes go to `<data>/c/...`; an existing game file opened
+  for writing is copied there first; deleting or moving a game file away records a whiteout
+  (`<data>/whiteouts.txt`) that hides it. WA's start-up test renames `steam.dat` to `steam.dat~`
+  and back; without whiteouts it warns that the folder is not writable.
+- `src/w32/`: kernel32 (core, files, sync), advapi32 (registry over the store), user32 and gdi32
+  (only what start-up needs), shlwapi/ole32/comctl32/wtsapi32/version/comdlg32/shell32, steam_api.
+- Delay-loaded DLLs (`tools/list_delay_imports.py`): DDRAW, comdlg32, WINSPOOL, SHELL32, SHLWAPI,
+  oledlg, ole32, OLEAUT32, steam_api, OPENGL32, VERSION, WININET, OLEACC. A missing one makes
+  WA's `__delayLoadHelper2` raise 0xC06D007E/7F.
+- Open: guest SEH dispatch (RaiseException, C++ throw 0xE06D7363 seen once at start-up after
+  CreateFileW); one start-up run where the game folder briefly read as missing (not reproduced
+  in 8 runs since; `WA_TRACE_FILES=1` logs directory listings); `WritePrivateProfileStringA`
+  and profile enumeration are stubs.
