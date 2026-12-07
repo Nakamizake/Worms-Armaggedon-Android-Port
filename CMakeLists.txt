@@ -18,6 +18,7 @@ add_library(wa_core SHARED
     src/runtime/cpu_state.c
     src/runtime/native_call.c
     src/runtime/manual.c
+    src/runtime/ai_coroutine.c
     src/runtime/mmx_state.c
 )
 target_link_libraries(wa_core PRIVATE wa_gen dbghelp)

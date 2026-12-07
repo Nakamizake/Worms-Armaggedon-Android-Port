@@ -1,7 +1,9 @@
 /*
  * Hand-written overrides.
  *
- * recomp_lookup_manual: guest functions replaced by host code (none yet).
+ * recomp_lookup_manual: guest functions replaced by host code. Each must also
+ * be listed in config/manual_functions.json, so the lifter leaves its body out
+ * and routes direct calls here too.
  *
  * IAT hooks: WA.exe is a real loaded module, so the Windows loader filled its
  * IAT with real function addresses and lifted calls through it go straight to
@@ -18,8 +20,12 @@
 
 recomp_func_t recomp_lookup_manual(uint32_t va)
 {
-    (void)va;
-    return NULL;
+    switch (va) {
+    case 0x005646D0u: return wa_ai_start;   /* ai_coroutine.c */
+    case 0x00564730u: return wa_ai_yield;
+    case 0x00564760u: return wa_ai_resume;
+    default: return NULL;
+    }
 }
 
 /* ---- hooks ---- */

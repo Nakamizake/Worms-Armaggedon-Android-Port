@@ -1,0 +1,5 @@
+{
+ "0x005646D0": "wa_ai_start",
+ "0x00564730": "wa_ai_yield",
+ "0x00564760": "wa_ai_resume"
+}

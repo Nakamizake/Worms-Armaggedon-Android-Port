@@ -28,5 +28,5 @@ tail -1 "$ROOT/local/regen_abi.txt"
 echo "== recomp"
 mkdir -p "$ROOT/src/recomp/gen"
 rm -f "$ROOT"/src/recomp/gen/*.c
-"$PY" -m tools.recomp "$EXE" --all --split 250 --gen-dir "$ROOT/src/recomp/gen" > "$ROOT/local/regen_recomp.txt" 2>&1
+"$PY" -m tools.recomp "$EXE" --all --split 250 --gen-dir "$ROOT/src/recomp/gen" --manual-functions "$ROOT/config/manual_functions.json" > "$ROOT/local/regen_recomp.txt" 2>&1
 "$PY" -c "import json;s=json.load(open('tools/recomp/output/summary.json'));print('translated',s['translated'],'failed',s['failed'],'unresolved',s['unresolved_stubs'])"
