@@ -396,15 +396,23 @@ SDLActivity Java classes.
   reads keys once a frame, and a quick tap would come and go unseen. They show while WA hides
   its cursor outside the 640x480 frontend.
 - Weapon panel: in a match WA takes the mouse from WM_MOUSEMOVE and puts it back in the middle
-  with SetCursorPos; its panel cursor adds up the moves and stops at the panel's edges. So a
-  tap first pushes that cursor into the panel's bottom-right corner (fixed: the panel hangs from
-  the frame's bottom-right), then moves it from there to the target and clicks, one step every
-  40 ms (`message.c`, `panel_click`). While the panel is open (a right click in a match opened
-  it, as far as we know) the buttons step aside and `touchpad.c` draws WA's own panel again,
-  cut in two halves side by side, as large as the screen allows (nearest filtering), over the
-  dimmed game: ammo, greyed weapons and the weapon's name stay WA's. A tap on that copy is a
-  click on the matching panel pixel; a tap beside it closes the panel (right click).
-- App icon: `tools/exe_icon.py` takes WA.exe's own icon (48x48, scaled x4 with sharp pixels)
-  at build time; `apk.sh` links it as the launcher icon. It stays in local/.
+  with SetCursorPos; its panel cursor adds up the moves and stops at the panel's edges. A move
+  WA sees whole goes at most half the window from the middle, so longer ones go in pieces.
+  While the buttons show, `opengl.c` (`gles_find_panel`) reads the rightmost 32 columns of each
+  frame and looks for the panel's grey border (156,157,156: a long vertical line with a black
+  cell column beside it, then the top and bottom lines leftward); WA's own cursor may cover
+  bits of it. Found, it is the panel's rectangle: its size changes (a team-colour row in
+  multiplayer), so nothing is assumed about it, and the panel is open exactly while it is seen.
+  Then the buttons step aside and `touchpad.c` draws that rectangle again, whole, on the right,
+  as tall as the screen allows (nearest filtering), over the dimmed game: ammo, greyed weapons
+  and the weapon's name stay WA's. A tap on that copy pushes WA's cursor into the panel's
+  bottom-right corner (2 px inside the border), moves it from there to the matching panel
+  pixel and clicks, one step every 40 ms (`message.c`, `panel_click`); a tap beside it closes
+  the panel (right click). An earlier try guessed the panel's state from our own right clicks
+  and its place from fixed offsets: on a phone in multiplayer both went wrong.
+- App icon: `tools/exe_icon.py` takes WA.exe's own icon (48x48) at build time, scaled with
+  sharp pixels for every density, plus an adaptive icon (Android 8+, what most launchers show:
+  without it a phone's launcher kept the default robot) of that icon on a dark square, inside
+  the safe zone. It stays in local/.
 - The bundled game leaves out its owner's play data: teams (the save), replays, logs, saved
   maps, last maps and thumbnails, WormKit modules. WA starts fine without them.

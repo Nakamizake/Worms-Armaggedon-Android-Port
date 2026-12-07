@@ -1193,6 +1193,64 @@ static void test_shot(SDL_Window *win)
     }
 }
 
+/* WA's weapon panel in its frame (bound g_fbo): its border is one grey, a vertical line at
+ * the right (a few pixels from the frame's edge) and a horizontal one on top. Found each
+ * frame of a match for touchpad.c, which draws it large while it is up. */
+static int panel_grey(const uint8_t *p)
+{
+    return SDL_abs(p[0] - 156) <= 8 && SDL_abs(p[1] - 157) <= 8 && SDL_abs(p[2] - 156) <= 8;
+}
+
+static void gles_find_panel(void)
+{
+    enum { STRIP = 32 };
+    static uint8_t *buf;
+    static int cap;
+    int w = g_fbo_w, h = g_fbo_h, x, y, r[4], need = SDL_max(STRIP * h, w) * 4;
+    if (w <= STRIP || h <= 0 || !touchpad_shown()) { touchpad_panel_set(0, NULL); return; }
+    if (need > cap) {
+        uint8_t *nb = (uint8_t *)realloc(buf, (size_t)need);
+        if (!nb) { touchpad_panel_set(0, NULL); return; }
+        buf = nb;
+        cap = need;
+    }
+    p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    p_glReadPixels(w - STRIP, 0, STRIP, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);   /* rows bottom-up */
+    for (x = STRIP - 1; x >= 0; x--) {     /* the right border: a long grey line, short gaps allowed */
+        int best = 0, bt = 0, start = -1, last = -1000;
+        for (y = 0; y < h; y++) {
+            if (!panel_grey(buf + ((size_t)(h - 1 - y) * STRIP + (size_t)x) * 4)) continue;
+            if (y - last > 40) start = y;
+            last = y;
+            if (last - start + 1 > best) { best = last - start + 1; bt = start; }
+        }
+        if (best >= 120 && x >= 2) {
+            int black = 0;                 /* just inside: the cells' black, not grey terrain */
+            for (y = bt + 2; y < bt + best - 2; y++) {
+                const uint8_t *p = buf + ((size_t)(h - 1 - y) * STRIP + (size_t)(x - 2)) * 4;
+                black += p[0] < 12 && p[1] < 12 && p[2] < 12;
+            }
+            if (black * 10 < best * 6) continue;
+            r[1] = bt;
+            r[2] = w - STRIP + x;
+            r[3] = bt + best - 1;
+            break;
+        }
+    }
+    if (x < 0) { touchpad_panel_set(0, NULL); return; }
+    /* The left end: along the top and the bottom border, leftwards while grey, over short
+     * gaps (WA's own arrow cursor may lie on one of them). */
+    r[0] = r[2];
+    for (y = 0; y < 2; y++) {
+        int last = r[2];
+        p_glReadPixels(0, h - 1 - r[1 + 2 * y], w, 1, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+        for (x = r[2]; x >= 0 && last - x <= 40; x--)
+            if (panel_grey(buf + (size_t)x * 4)) last = x;
+        r[0] = SDL_min(r[0], last);
+    }
+    touchpad_panel_set(r[2] - r[0] >= 80, r);
+}
+
 /* The touch buttons over the frame (window units, top-down), on unit 0, with
  * the fallback program bound. */
 static void pad_quad(GVert *q, const TouchQuad *t, int ww, int wh)
@@ -1209,12 +1267,12 @@ static void pad_quad(GVert *q, const TouchQuad *t, int ww, int wh)
 
 static void gles_draw_pad(int ww, int wh)
 {
-    TouchQuad tq[16], pq[2];
+    TouchQuad tq[16], pq[1];
     GVert q[4];
     int i, n, np;
     touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
     n = touchpad_quads(tq, 16);
-    np = touchpad_panel_quads(pq);
+    np = touchpad_panel_quads(pq);       /* gles_find_panel ran on this frame */
     if ((n <= 0 && np <= 0) || ww <= 0 || wh <= 0) return;
     p_glEnable(GL_BLEND);
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
@@ -1262,6 +1320,7 @@ static void gles_present(SDL_Window *win)
     int pw, ph, ww, wh;
     if (!g_fbo) return;
     gles_init_programs();
+    gles_find_panel();                          /* WA's buffer is still the bound one */
     SDL_GetWindowSizeInPixels(win, &pw, &ph);
     SDL_GetWindowSize(win, &ww, &wh);
     user_view_rect(&vx, &vy, &vw, &vh);

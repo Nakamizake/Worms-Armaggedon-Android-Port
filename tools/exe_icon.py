@@ -1,12 +1,15 @@
 """Extract the largest icon from a Windows executable as a PNG (no third-party modules).
 
-    python tools/exe_icon.py WA.exe out.png [min_size]
+    python tools/exe_icon.py WA.exe out.png [min_size [canvas]]
+    python tools/exe_icon.py --solid RRGGBB size out.png
 
 Reads the PE resource tree (RT_GROUP_ICON -> RT_ICON), picks the largest and deepest image,
 decodes it (PNG as is, or a DIB at 1/4/8/24/32 bits with its AND mask) and scales it up by a
 whole factor (nearest neighbour, so the pixels stay sharp) until it is at least min_size
-(default 192, Android's xxxhdpi launcher icon). Used by tools/apk.sh for the app icon; the
-output stays in local/ (it is the game's own artwork).
+(default 192, Android's xxxhdpi launcher icon); with a canvas size it is centred on a
+transparent square that big (an adaptive icon's foreground). --solid writes a plain square
+(its background). Used by tools/apk.sh for the app icon; the output stays in local/ (it is
+the game's own artwork).
 """
 import struct
 import sys
@@ -158,9 +161,17 @@ def scale(w, h, rgba, k):
     return w * k, h * k, bytes(out)
 
 
+def solid(size, rgb, dst):
+    open(dst, 'wb').write(png(size, size, (bytes(rgb) + b'\xff') * (size * size)))
+
+
 def main():
+    if sys.argv[1] == '--solid':                 # --solid RRGGBB size out.png (adaptive background)
+        solid(int(sys.argv[3]), bytes.fromhex(sys.argv[2]), sys.argv[4])
+        return
     exe, dst = sys.argv[1], sys.argv[2]
     min_size = int(sys.argv[3]) if len(sys.argv) > 3 else 192
+    canvas = int(sys.argv[4]) if len(sys.argv) > 4 else 0     # adaptive foreground: centred
     res = pe_resources(open(exe, 'rb').read())
     icons = res.get(RT_ICON, {})
     best = None
@@ -185,9 +196,18 @@ def main():
     d = best[1]
     w, h, rgba = png_decode(d) if d[:4] == b'\x89PNG' else dib_rgba(d)
     k = max(1, -(-min_size // w))
+    iw, ih = w, h
     w, h, rgba = scale(w, h, rgba, k)
+    if canvas > w and canvas > h:
+        ox, oy = (canvas - w) // 2, (canvas - h) // 2
+        out = bytearray(canvas * canvas * 4)
+        for y in range(h):
+            o = ((oy + y) * canvas + ox) * 4
+            out[o:o + w * 4] = rgba[y * w * 4:(y + 1) * w * 4]
+        w = h = canvas
+        rgba = bytes(out)
     open(dst, 'wb').write(png(w, h, rgba))
-    print('%s: %dx%d icon (x%d) -> %s' % (exe, w // k, h // k, k, dst))
+    print('%s: %dx%d icon (x%d) -> %s' % (exe, iw, ih, k, dst))
 
 
 if __name__ == '__main__':

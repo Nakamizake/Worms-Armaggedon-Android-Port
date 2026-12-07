@@ -72,21 +72,33 @@ static int g_gw, g_gh;                        /* WA's frame, guest pixels */
 
 static int visible(const Button *b) { (void)b; return !g_panel; }
 
-/* The weapon panel, enlarged. WA draws it small at the frame's bottom-right corner (a
- * fixed size in frame pixels: 13 rows, Util and F1..F12, of 29 pixels, and the weapon's
- * name under them). On a phone it is drawn again over the middle of the screen, cut
- * in two halves side by side (Util..F6, F7..F12 and the name), as large as fits; a tap
- * on it is a click on the panel itself (message.c moves WA's cursor there). */
-#define PANEL_L 188                           /* its left edge, frame pixels from the right */
-#define PANEL_R 11                             /* its right edge */
-static const int k_part[2][2] = { { 392, 189 }, { 189, 23 } };   /* top, bottom: from the frame's bottom */
-#define PANEL_GAP 10                          /* between the halves, frame pixels */
+/* The weapon panel, enlarged. WA draws it small at the frame's bottom-right corner;
+ * opengl.c finds it in each frame of a match (its grey border, touchpad_panel_set), so
+ * whether it is open and how tall it is (rows and the bottom line vary with the game)
+ * come from WA itself. On a phone it is drawn again at the right of the screen, whole,
+ * as large as the screen's height allows; a tap on it is a click on the panel itself
+ * (message.c moves WA's cursor there). */
+static int g_found;                           /* the panel is in the last frame */
+static int g_prect[4];                        /* its border, frame pixels: x0, y0, x1, y1 inclusive */
+
+void touchpad_panel_set(int found, const int *rect)
+{
+    g_found = found;
+    if (found) memcpy(g_prect, rect, sizeof(g_prect));
+}
+
+int touchpad_panel_rect(int *rect)
+{
+    if (!g_found) return 0;
+    memcpy(rect, g_prect, sizeof(g_prect));
+    return 1;
+}
 
 static float panel_scale(float *x0, float *y0)
 {
-    float pw = (float)(PANEL_L - PANEL_R), ph = (float)(k_part[0][0] - k_part[0][1]);
-    float sc = SDL_min(g_wh * 0.92f / ph, g_ww * 0.96f / (2 * pw + PANEL_GAP));
-    *x0 = (g_ww - (2 * pw + PANEL_GAP) * sc) * 0.5f;
+    float pw = (float)(g_prect[2] - g_prect[0] + 1), ph = (float)(g_prect[3] - g_prect[1] + 1);
+    float sc = SDL_min(g_wh * 0.96f / ph, g_ww * 0.5f / pw);
+    *x0 = g_ww - pw * sc - g_wh * 0.02f;
     *y0 = (g_wh - ph * sc) * 0.5f;
     return sc;
 }
@@ -94,40 +106,33 @@ static float panel_scale(float *x0, float *y0)
 int touchpad_panel_quads(TouchQuad *q)
 {
     float x0, y0, sc;
-    int i;
-    if (!g_panel || g_gw <= PANEL_L || g_gh <= k_part[0][0]) return 0;
+    if (!g_panel || g_gw <= 0 || g_gh <= 0) return 0;
     sc = panel_scale(&x0, &y0);
-    for (i = 0; i < 2; i++) {
-        float gx = (float)(g_gw - PANEL_L), gy0 = (float)(g_gh - k_part[i][0]), gy1 = (float)(g_gh - k_part[i][1]);
-        q[i].x = x0 + (float)i * (PANEL_L - PANEL_R + PANEL_GAP) * sc;
-        q[i].y = y0;
-        q[i].w = (PANEL_L - PANEL_R) * sc;
-        q[i].h = (gy1 - gy0) * sc;
-        q[i].u0 = gx / (float)g_gw;                  /* WA's frame: bottom-up texture */
-        q[i].u1 = (float)(g_gw - PANEL_R) / (float)g_gw;
-        q[i].v0 = 1.0f - gy0 / (float)g_gh;
-        q[i].v1 = 1.0f - gy1 / (float)g_gh;
-        q[i].alpha = 1.0f;
-    }
-    return 2;
+    q->x = x0;
+    q->y = y0;
+    q->w = (float)(g_prect[2] - g_prect[0] + 1) * sc;
+    q->h = (float)(g_prect[3] - g_prect[1] + 1) * sc;
+    q->u0 = (float)g_prect[0] / (float)g_gw;          /* WA's frame: bottom-up texture */
+    q->u1 = (float)(g_prect[2] + 1) / (float)g_gw;
+    q->v0 = 1.0f - (float)g_prect[1] / (float)g_gh;
+    q->v1 = 1.0f - (float)(g_prect[3] + 1) / (float)g_gh;
+    q->alpha = 1.0f;
+    return 1;
 }
 
 int touchpad_panel_hit(float x, float y, int *gx, int *gy)
 {
     float x0, y0, sc;
-    int i;
-    if (g_gw <= PANEL_L || g_gh <= k_part[0][0]) return 0;
+    if (!g_found) return 0;
     sc = panel_scale(&x0, &y0);
-    for (i = 0; i < 2; i++) {
-        float qx = x0 + (float)i * (PANEL_L - PANEL_R + PANEL_GAP) * sc;
-        float qh = (float)(k_part[i][0] - k_part[i][1]) * sc;
-        if (x < qx || x >= qx + (PANEL_L - PANEL_R) * sc || y < y0 || y >= y0 + qh) continue;
-        *gx = g_gw - PANEL_L + (int)((x - qx) / sc);
-        *gy = g_gh - k_part[i][0] + (int)((y - y0) / sc);
-        return 1;
-    }
-    return 0;
+    if (x < x0 || y < y0) return 0;
+    *gx = g_prect[0] + (int)((x - x0) / sc);
+    *gy = g_prect[1] + (int)((y - y0) / sc);
+    return *gx <= g_prect[2] && *gy <= g_prect[3];
 }
+
+int touchpad_panel_open(void) { return g_panel; }
+int touchpad_shown(void) { return g_shown; }
 
 /* ------------------------------------------------------------------ */
 /* Glyphs                                                              */
@@ -276,7 +281,7 @@ int touchpad_update(float ww, float wh)
     g_gh = ch;
     if (!shown && g_shown) touchpad_release_all();
     g_shown = shown;
-    g_panel = shown && user_weapon_panel();
+    g_panel = shown && g_found;
     for (int i = 0; i < N_BTN; i++)
         if (g_btn[i].lifted && SDL_GetTicks() - g_btn[i].t_down >= MIN_HOLD_MS) press(&g_btn[i], 0);
     return shown;
