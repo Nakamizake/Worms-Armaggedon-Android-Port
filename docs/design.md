@@ -207,3 +207,34 @@ worms and the HUD draw at the full window size (1914x1051 here) and the turns ru
   after start with a click at 14 s to skip the title.
 - Open: sound (phase 4), sockets (phase 5), the cursor is SDL's arrow and not WA's, guest SEH
   is still fatal, the frontend runs at up to ~120 frames/s (swap interval not checked yet).
+
+### Phase 4 result (2026-12-07)
+WA has sound on the portable host, and its replay logs match the original WA.exe byte for byte:
+`tools/port_getlogs.sh local/replays/orig local/replays/port` then
+`tools/cmplogs.sh local/replays/port local/replays/orig` gives SAME for all 8 replays of the
+stage 1 set (two 5-player online games, Quick CPU and offline games).
+- `src/w32/dsound.c`: IDirectSound and IDirectSoundBuffer as guest objects with host-bridge
+  vtables (every method of both interfaces). Buffer memory is guest heap, so Lock gives WA guest
+  pointers; DuplicateSoundBuffer shares the data. Our mixer (SDL audio thread, 44.1 kHz stereo
+  float, 512-frame device buffers) reads every playing buffer (8/16-bit, mono/stereo, any rate,
+  linear interpolation) with volume, pan and frequency, sums and clips. The play cursor is where
+  the mixer has read; the write cursor runs 15 ms ahead. WA asks for a 22.05 kHz 16-bit stereo
+  primary buffer and mixes its streams from a 400 ms WINMM timer (0x5753A0).
+- `src/w32/winmm.c`: mmioOpenA (read-only files) / Read / Seek / Descend / Ascend / Close.
+- Switches: `WA_MUTE=1` plays silence but mixes as usual (`tools/port_iter.sh` sets it unless
+  given), `WA_WAV_DUMP=file.wav` records the mix, `WA_TRACE_SOUND=1` logs buffer creation,
+  `WA_NO_SOUND=1` refuses DirectSoundCreate as before.
+- `/getlog` works (`wa_port.exe -- /getlog "C:\WA\...\x.WAgame"`; arguments with spaces are now
+  quoted into the command line), with GetTextMetricsA for its progress window.
+- The "game folder briefly missing" of phase 2 was SDL's UTF-8 -> UTF-16 path conversion: SDL3
+  uses libiconv-2.dll, and when the exe ran without MSYS2's clang64 on PATH it loaded Git's copy,
+  built on msvcrt. That one sets errno in the other C runtime, SDL read a stale errno, took the
+  conversion as failed and cut paths in half, now and then. The build copies clang64's
+  libiconv-2.dll beside wa_port.exe. (Its symptom here: a C++ throw "Can't open language file".)
+- AI coroutine: when WA restarts the AI before it finished (a turn cut short), the parked host
+  thread is now woken and leaves through `__builtin_longjmp` to its base, and its slot is freed;
+  before, slots ran out after 16 restarts ("too many coroutines", ~9 minutes into a CPU game).
+- RaiseException logs the thrown C++ type and the code addresses on the stack before stopping.
+- Open: the sound is checked by its levels only (continuous in a 2.5 minute CPU match, no
+  dropouts); an ear test against the PC is pending. The title explosion clips, as any
+  saturating mix of those sounds would.

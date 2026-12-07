@@ -32,7 +32,18 @@ target_link_libraries(wa_port PRIVATE wa_gen SDL3::SDL3)
 if(WIN32)
     # Lifted code keeps a host frame per guest frame: give the game thread room.
     target_link_options(wa_port PRIVATE -Wl,--stack,0x4000000)
+    # SDL3 needs the libiconv built with it, beside the exe: another libiconv-2.dll on
+    # PATH (Git's, on msvcrt) sets errno in the wrong C runtime, and SDL then cuts
+    # UTF-8 -> UTF-16 paths short at random (the game folder "disappears").
+    get_filename_component(WA_CC_DIR ${CMAKE_C_COMPILER} DIRECTORY)
+    find_file(WA_ICONV_DLL libiconv-2.dll HINTS ${WA_CC_DIR} NO_DEFAULT_PATH)
     add_custom_command(TARGET wa_port POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3::SDL3-shared>
                 $<TARGET_FILE_DIR:wa_port>)
+    if(WA_ICONV_DLL)
+        add_custom_command(TARGET wa_port POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WA_ICONV_DLL} $<TARGET_FILE_DIR:wa_port>)
+    else()
+        message(WARNING "libiconv-2.dll not found next to the compiler: copy SDL3's libiconv beside wa_port.exe")
+    endif()
 endif()

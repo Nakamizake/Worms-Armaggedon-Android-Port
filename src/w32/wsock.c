@@ -149,17 +149,3 @@ const W32Export w32_ws2_32_exports[] = {
     X(WSAAccept, 5),
     XEND
 };
-
-/* ---- DSOUND: no sound device until the audio phase; WA then runs silent ---- */
-
-W32(DirectSoundCreate)
-{
-    port_log("[DSOUND] DirectSoundCreate: no sound device yet (DSERR_NODRIVER)\n");
-    if (ARG(1)) MEM32(ARG(1)) = 0;
-    RET(3, 0x88780078u);
-}
-
-const W32Export w32_dsound_exports[] = {
-    XO(DirectSoundCreate, 1, 3),
-    XEND
-};

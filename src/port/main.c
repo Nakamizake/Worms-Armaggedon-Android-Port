@@ -82,7 +82,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--")) {
             for (i++; i < argc; i++) {
                 size_t n = strlen(g_command_line);
-                snprintf(g_command_line + n, sizeof(g_command_line) - n, " %s", argv[i]);
+                /* Quoted as the Windows command line would carry it: WA splits on spaces. */
+                snprintf(g_command_line + n, sizeof(g_command_line) - n, strchr(argv[i], ' ') ? " \"%s\"" : " %s",
+                         argv[i]);
             }
         }
     }

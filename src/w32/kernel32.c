@@ -89,6 +89,28 @@ W32(IsProcessorFeaturePresent) { RET(1, 0); }
 W32(OutputDebugStringA) { port_log("[DBG] %s", ARGS(0)); RET(1, 0); }
 W32(RaiseException)
 {
+    /* Diagnostics until guest SEH dispatch exists: the C++ type thrown and the
+       code addresses on the stack (callers, most recent first). */
+    if (ARG(0) == 0xE06D7363u && ARG(2) >= 3 && ARG(3)) {
+        uint32_t ti = MEM32(ARG(3) + 8), cta, i, n;
+        if (ti && (cta = MEM32(ti + 12)) != 0) {
+            n = MEM32(cta);
+            for (i = 0; i < n && i < 4; i++) {
+                uint32_t ct = MEM32(cta + 4 + 4 * i), td = ct ? MEM32(ct + 4) : 0;
+                if (td) port_log("[K32] C++ throw: type %s (object 0x%08X)\n", GSTR(td + 8), MEM32(ARG(3) + 4));
+            }
+        }
+    }
+    {
+        uint32_t p, shown = 0;
+        for (p = g_esp; p < g_esp + 0x800 && shown < 24; p += 4) {
+            uint32_t v = MEM32(p);
+            if (v >= 0x401000u && v < 0x400000u + pe_image_size()) {
+                port_log("[K32]   stack %08X: %08X\n", p, v);
+                shown++;
+            }
+        }
+    }
     port_fatal("[K32] RaiseException(0x%08X, flags %u, %u args at 0x%08X) from 0x%08X\n",
                ARG(0), ARG(1), ARG(2), ARG(3), MEM32(g_esp));
 }

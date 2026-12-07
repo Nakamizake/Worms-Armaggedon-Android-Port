@@ -44,10 +44,12 @@ typedef struct {
     GuestRegs main, ai;
     CpuSnap snap;
     int done;
+    int abandoned;      /* restarted by the game: the parked thread is to leave */
+    void *exit_jb[5];   /* __builtin_setjmp buffer at the base of the AI thread */
 } Coro;
 
 #define CORO_MAX 16
-static Coro g_coro[CORO_MAX];
+static Coro *g_coro[CORO_MAX];
 static SDL_Mutex *g_coro_lock;
 
 static void snap_save(CpuSnap *s)
@@ -98,6 +100,24 @@ static void regs_load(const GuestRegs *r)
     MEM32(g_fs_base) = r->seh_head;
 }
 
+static void coro_free(Coro *c)
+{
+    if (c->thread) SDL_WaitThread(c->thread, NULL);
+    if (c->to_ai) SDL_DestroySemaphore(c->to_ai);
+    if (c->to_main) SDL_DestroySemaphore(c->to_main);
+    SDL_free(c);
+}
+
+/* A coroutine the game starts again before it finished (a turn cut short) is
+ * parked in a yield, or not started yet. Its thread is woken to leave: it
+ * jumps back to its base without touching guest state, and its slot is freed. */
+static void coro_abandon(Coro *c)
+{
+    c->abandoned = 1;
+    if (c->thread) SDL_SignalSemaphore(c->to_ai);
+    coro_free(c);
+}
+
 static Coro *coro_get(uint32_t ctx, int fresh)
 {
     int i, free_i = -1;
@@ -105,19 +125,17 @@ static Coro *coro_get(uint32_t ctx, int fresh)
     if (!g_coro_lock) g_coro_lock = SDL_CreateMutex();
     SDL_LockMutex(g_coro_lock);
     for (i = 0; i < CORO_MAX; i++) {
-        if (g_coro[i].ctx == ctx) {
-            if (!fresh) { SDL_UnlockMutex(g_coro_lock); return &g_coro[i]; }
-            /* Restarted before it finished: the old thread stays parked for
-             * good (it holds nothing but its host stack). */
-            port_log("[AI] coroutine 0x%08X restarted; its old thread is abandoned\n", ctx);
-            g_coro[i].ctx = 0xFFFFFFFFu;
+        if (g_coro[i] && g_coro[i]->ctx == ctx) {
+            if (!fresh) { SDL_UnlockMutex(g_coro_lock); return g_coro[i]; }
+            coro_abandon(g_coro[i]);
+            g_coro[i] = NULL;
         }
-        if (!g_coro[i].ctx && free_i < 0) free_i = i;
+        if (!g_coro[i] && free_i < 0) free_i = i;
     }
     if (free_i < 0) port_fatal("[AI] too many coroutines\n");
-    c = &g_coro[free_i];
-    memset(c, 0, sizeof(*c));
+    c = (Coro *)SDL_calloc(1, sizeof(Coro));
     c->ctx = ctx;
+    g_coro[free_i] = c;
     SDL_UnlockMutex(g_coro_lock);
     return c;
 }
@@ -128,6 +146,7 @@ static void handoff(Coro *c, SDL_Semaphore *wake, SDL_Semaphore *wait)
     snap_save(&c->snap);
     SDL_SignalSemaphore(wake);
     SDL_WaitSemaphore(wait);
+    if (wait == c->to_ai && c->abandoned) __builtin_longjmp(c->exit_jb, 1);
     snap_load(&c->snap);
 }
 
@@ -136,11 +155,11 @@ static void main_resumed(Coro *c)
     regs_load(&c->main);
     g_eax = 1;
     if (c->done) {
-        SDL_WaitThread(c->thread, NULL);
-        SDL_DestroySemaphore(c->to_ai);
-        SDL_DestroySemaphore(c->to_main);
-        c->thread = NULL;
-        c->ctx = 0;
+        int i;
+        SDL_LockMutex(g_coro_lock);
+        for (i = 0; i < CORO_MAX; i++) if (g_coro[i] == c) g_coro[i] = NULL;
+        SDL_UnlockMutex(g_coro_lock);
+        coro_free(c);
     }
 }
 
@@ -151,6 +170,9 @@ static int SDLCALL ai_thread(void *arg)
     recomp_func_t body;
 
     SDL_WaitSemaphore(c->to_ai);
+    if (c->abandoned) return 0;
+    /* Lifted frames are plain C frames: jumping over them unwinds nothing. */
+    if (__builtin_setjmp(c->exit_jb)) return 0;
     snap_load(&c->snap);
     regs_load(&c->ai);
     MEM32(ctx + 0x34) = 1;

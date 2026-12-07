@@ -463,7 +463,22 @@ W32(GetDeviceCaps)
     RET(2, r);
 }
 
+/* TEXTMETRICA of the one font we have: the system dialog font's cell (8x16). No
+   text is drawn through GDI; WA only measures with it. */
+W32(GetTextMetricsA)
+{
+    uint8_t *tm = (uint8_t *)ARGP(1);
+    int32_t v[11] = { 16, 13, 3, 3, 0, 7, 14, 400, 0, 96, 96 };
+    memset(tm, 0, 56);
+    memcpy(tm, v, sizeof(v));
+    tm[44] = 0x20; tm[45] = 0xFF; tm[46] = 0x1F; tm[47] = 0x20;   /* first, last, default, break */
+    tm[51] = 0x22;                                                  /* VARIABLE_PITCH | FF_SWISS */
+    tm[52] = 0;                                                     /* ANSI_CHARSET */
+    RET(2, 1);
+}
+
 const W32Export w32_gdi32_exports[] = {
+    X(GetTextMetricsA, 2),
     X(GetDeviceCaps, 2), X(GetStockObject, 1), X(CreateSolidBrush, 1), X(CreatePen, 3),
     X(DeleteObject, 1), X(CreateDIBSection, 6), X(CreateCompatibleBitmap, 3), X(CreateBitmap, 5),
     X(GetObjectA, 3), X(CreateCompatibleDC, 1), X(DeleteDC, 1), X(SelectObject, 2),
