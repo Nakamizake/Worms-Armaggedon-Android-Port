@@ -193,7 +193,20 @@ static HWND WINAPI hk_GetActiveWindow(void)
     return GetActiveWindow();
 }
 
+/* WA allows one instance: it creates the semaphore "Worms Armageddon" at
+ * startup (0x004E7CF0) and quits when it already exists. The recomp uses its
+ * own name, so it can run next to the original WA.exe (LAN cross-play tests
+ * on one PC). */
+static HANDLE WINAPI hk_CreateSemaphoreA(LPSECURITY_ATTRIBUTES sa, LONG initial, LONG max,
+                                         LPCSTR name)
+{
+    if (name && !strcmp(name, "Worms Armageddon"))
+        name = "Worms Armageddon (recomp)";
+    return CreateSemaphoreA(sa, initial, max, name);
+}
+
 static const struct { const char *dll, *fn; void *hook; } g_hooks[] = {
+    { "KERNEL32.dll", "CreateSemaphoreA", (void *)hk_CreateSemaphoreA },
     { "USER32.dll", "GetForegroundWindow", (void *)hk_GetForegroundWindow },
     { "USER32.dll", "GetActiveWindow", (void *)hk_GetActiveWindow },
     { "KERNEL32.dll", "GetProcAddress", (void *)hk_GetProcAddress },
