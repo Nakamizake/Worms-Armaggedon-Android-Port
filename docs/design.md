@@ -364,3 +364,12 @@ SDLActivity Java classes.
   opens the on-screen keyboard; phase 7).
 - Emulator result (x86_64, Android 14, software GPU): boot, intro, title screen and main menu
   (a tap is a click), ~66 frames/s. Not yet: sound, a match, the phone (arm64), the gate.
+- Private full APK (owner's tests only, never published): `WA_BUNDLE_GAME=1 tools/apk.sh`
+  puts the game folder in as `assets/game.tar` (deflated: 487 MiB APK) plus `assets/game.id`;
+  the app unpacks it into its internal `files/game` on the first start of each id (~6-9 s on
+  the emulator). If the external data folder is not writable (left by an earlier install's
+  uid), the data goes to internal `files/data`.
+- First phone (POCO F8 Pro, arm64, HyperOS), 2026-12-07: the full APK installed by hand;
+  intro, menus and a quick match start. Nothing to do in the match yet: no in-game controls
+  (phase 7). That phone's USB adb link kept dropping ("read failed" right after connecting),
+  so no phone logcat yet; wireless debugging is the way to get one.
