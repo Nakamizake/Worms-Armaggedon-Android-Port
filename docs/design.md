@@ -286,4 +286,8 @@ gets the map thumbnail, both mark ready and the host starts. Their replays give 
   (the user was in the original's window), not confirmed.
 - Still not modelled (stop with "not implemented" if reached): GDI text output, viewport and
   mapping-mode calls, `CreateProcessA`, `WinHelpA`, `mouse_event`, `CompareStringA/W`.
-- Open: WormNET (not tried: it logs in on a public server under the player's name).
+- WormNET: the lobby crashed on open (WA creates a strip window with height -4, Windows makes
+  a negative size 0, we did not; WA sized a surface from it and MFC threw a memory
+  exception). With the clamp the port fetches the server list over HTTP
+  (wormnet1.team17.com:80), logs in over IRC (port 6667) and lists channels and players.
+  Open: joining a channel, hosting and joining games there (user test).
