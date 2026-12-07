@@ -87,15 +87,30 @@ static int is_wormkit(const char *path)
  * and shows a warning box for each refused one; read the option as 0 here
  * (hk_RegSetValueExA keeps the game from saving that 0 back). */
 static int g_trace_gpa; /* WA_TRACE_GPA=1: log what the game looks up */
+/* WA_RENDERER=n: read Options\Renderer as n for this run (never saved back). */
+static int g_renderer_override = -1;
+
+/* Values the recomp reads differently from the registry; never written back. */
+static int option_override(LPCSTR name, DWORD *value)
+{
+    if (!name) return 0;
+    if (!_stricmp(name, "LoadWormKitModules")) { *value = 0; return 1; }
+    if (g_renderer_override >= 0 && !_stricmp(name, "Renderer")) {
+        *value = (DWORD)g_renderer_override;
+        return 1;
+    }
+    return 0;
+}
 
 static LONG WINAPI hk_RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved,
                                        LPDWORD type, LPBYTE data, LPDWORD size)
 {
-    if (name && !_stricmp(name, "LoadWormKitModules")) {
+    DWORD forced;
+    if (option_override(name, &forced)) {
         if (type) *type = REG_DWORD;
         if (data) {
             if (!size || *size < 4) { if (size) *size = 4; return ERROR_MORE_DATA; }
-            *(DWORD *)data = 0;
+            *(DWORD *)data = forced;
         }
         if (size) *size = 4;
         return ERROR_SUCCESS;
@@ -117,7 +132,8 @@ static LONG WINAPI hk_RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved,
 static LONG WINAPI hk_RegSetValueExA(HKEY key, LPCSTR name, DWORD reserved, DWORD type,
                                      const BYTE *data, DWORD size)
 {
-    if (name && !_stricmp(name, "LoadWormKitModules")) return ERROR_SUCCESS;
+    DWORD forced;
+    if (option_override(name, &forced)) return ERROR_SUCCESS;
     return RegSetValueExA(key, name, reserved, type, data, size);
 }
 
@@ -232,7 +248,37 @@ static HANDLE WINAPI hk_CreateSemaphoreA(LPSECURITY_ATTRIBUTES sa, LONG initial,
     return CreateSemaphoreA(sa, initial, max, name);
 }
 
+/* Test mode (WA_PLAYER_NAME=name): the recomp and the original share win.ini
+ * (VirtualStore), so on one PC both would join a LAN game under the same name,
+ * which the host refuses. Read NetSettings\PlayerName as this name and never
+ * write it back. */
+static const char *g_player_name;
+
+static int is_player_name(LPCSTR app, LPCSTR key)
+{
+    return g_player_name && app && key && !_stricmp(app, "NetSettings") &&
+           !_stricmp(key, "PlayerName");
+}
+
+static DWORD WINAPI hk_GetProfileStringA(LPCSTR app, LPCSTR key, LPCSTR def, LPSTR out,
+                                         DWORD size)
+{
+    if (is_player_name(app, key) && out && size) {
+        lstrcpynA(out, g_player_name, (int)size);
+        return (DWORD)lstrlenA(out);
+    }
+    return GetProfileStringA(app, key, def, out, size);
+}
+
+static BOOL WINAPI hk_WriteProfileStringA(LPCSTR app, LPCSTR key, LPCSTR value)
+{
+    if (is_player_name(app, key)) return TRUE;
+    return WriteProfileStringA(app, key, value);
+}
+
 static const struct { const char *dll, *fn; void *hook; } g_hooks[] = {
+    { "KERNEL32.dll", "GetProfileStringA", (void *)hk_GetProfileStringA },
+    { "KERNEL32.dll", "WriteProfileStringA", (void *)hk_WriteProfileStringA },
     { "KERNEL32.dll", "CreateSemaphoreA", (void *)hk_CreateSemaphoreA },
     { "USER32.dll", "GetForegroundWindow", (void *)hk_GetForegroundWindow },
     { "USER32.dll", "GetActiveWindow", (void *)hk_GetActiveWindow },
@@ -277,6 +323,12 @@ int wa_install_hooks(void)
     SetEnvironmentVariableA("SteamAppId", WA_STEAM_APP_ID);
     SetEnvironmentVariableA("SteamGameId", WA_STEAM_APP_ID);
     g_trace_gpa = getenv("WA_TRACE_GPA") && atoi(getenv("WA_TRACE_GPA"));
+    g_player_name = getenv("WA_PLAYER_NAME");
+    if (g_player_name) wa_log("[HOOK] LAN player name forced for this run\n");
+    if (getenv("WA_RENDERER")) {
+        g_renderer_override = atoi(getenv("WA_RENDERER"));
+        wa_log("[HOOK] renderer forced to %d for this run\n", g_renderer_override);
+    }
     g_test_focus = getenv("WA_TEST_FOCUS") && atoi(getenv("WA_TEST_FOCUS"));
     if (g_test_focus) wa_log("[HOOK] test mode: the game window always counts as foreground\n");
     for (i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {

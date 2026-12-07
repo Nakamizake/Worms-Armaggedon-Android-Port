@@ -26,6 +26,7 @@
 #include <dbghelp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "recomp_types.h"
 #include "wa_runtime.h"
@@ -142,10 +143,97 @@ static int is_native_code(uint32_t va)
                            PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
+/* ---- inventory (WA_INVENTORY=1): which native code does the game use? ----
+ * Counts calls per native target (guest -> native) and per callback target
+ * (native -> guest), with the guest return address of the first call, so a COM
+ * method (not exported) can be named from its call site. inventory_thread
+ * rewrites build32/inventory.txt every few seconds. */
+#define INV_SIZE 4096
+typedef struct { volatile LONG va; volatile LONG count; uint32_t site; int callback; } InvEntry;
+static InvEntry g_inv[INV_SIZE];
+static int g_inventory;
+
+static void inventory_note(uint32_t va, uint32_t site, int callback)
+{
+    uint32_t h = (va * 2654435761u) >> 20, i;
+    for (i = 0; i < INV_SIZE; i++) {
+        InvEntry *e = &g_inv[(h + i) & (INV_SIZE - 1)];
+        LONG cur = e->va;
+        if (cur == (LONG)va) { InterlockedIncrement(&e->count); return; }
+        if (cur == 0) {
+            if (InterlockedCompareExchange(&e->va, (LONG)va, 0) == 0) {
+                e->site = site;
+                e->callback = callback;
+                InterlockedIncrement(&e->count);
+                return;
+            }
+            if (e->va == (LONG)va) { InterlockedIncrement(&e->count); return; }
+        }
+    }
+}
+
+static void inventory_name(uint32_t va, char *out, size_t n)
+{
+    char buf[sizeof(SYMBOL_INFO) + 128], mod[MAX_PATH] = "?";
+    SYMBOL_INFO *sym = (SYMBOL_INFO *)buf;
+    DWORD64 disp = 0;
+    HMODULE hm = NULL;
+    const char *base;
+
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)va, &hm))
+        GetModuleFileNameA(hm, mod, sizeof(mod));
+    base = strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod;
+    memset(buf, 0, sizeof(buf));
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 127;
+    if (SymFromAddr(GetCurrentProcess(), va, &disp, sym) && disp == 0)
+        _snprintf(out, n, "%s!%s", base, sym->Name);
+    else
+        _snprintf(out, n, "%s+0x%X", base, (unsigned)(va - (uint32_t)(uintptr_t)hm));
+    out[n - 1] = 0;
+}
+
+static DWORD WINAPI inventory_thread(LPVOID arg)
+{
+    char path[MAX_PATH], name[200];
+    (void)arg;
+    wa_side_path(path, sizeof(path), "inventory.txt");
+    for (;;) {
+        FILE *f;
+        int i;
+        Sleep(3000);
+        SymRefreshModuleList(GetCurrentProcess());
+        f = fopen(path, "w");
+        if (!f) continue;
+        fprintf(f, "# kind count target name first-guest-return\n");
+        for (i = 0; i < INV_SIZE; i++) {
+            InvEntry *e = &g_inv[i];
+            if (!e->va) continue;
+            if (e->callback) _snprintf(name, sizeof(name), "guest");
+            else inventory_name((uint32_t)e->va, name, sizeof(name));
+            name[sizeof(name) - 1] = 0;
+            fprintf(f, "%s %ld %08X %s %08X\n", e->callback ? "CB" : "CALL", e->count,
+                    (uint32_t)e->va, name, e->site);
+        }
+        fclose(f);
+    }
+}
+
+static void inventory_start(void)
+{
+    const char *s = getenv("WA_INVENTORY");
+    if (!s || !atoi(s)) return;
+    g_inventory = 1;
+    CreateThread(NULL, 0, inventory_thread, NULL, 0, NULL);
+    wa_log("[RT] inventory of native calls -> inventory.txt\n");
+}
+
 /* Last stop of every indirect call that is not lifted guest code. */
 recomp_func_t recomp_lookup_kernel(uint32_t va)
 {
     if (!is_native_code(va)) return NULL;
+    if (g_inventory) inventory_note(va, MEM32(g_esp), 0);
     t_native_target = va;
     return native_trampoline;
 }
@@ -214,6 +302,7 @@ static uint64_t __cdecl cb_run(uint32_t in_ecx, uint32_t in_edx)
         sample_register();
     }
     if (!fn) { wa_log("[RT] callback to 0x%08X: no lifted function\n", va); abort(); }
+    if (g_inventory) inventory_note(va, ret_addr, 1);
 
     t_host_resume = 0;
     g_ecx = in_ecx;
@@ -428,6 +517,7 @@ void wa_run_guest_entry(void (*fn)(void))
     thread_init_guest(top);
     g_esp = top - 16;
     sampler_start();
+    inventory_start();
     PUSH32(g_esp, 0); /* return address of the entry point: never used */
     call_on_stack(fn, host_top);
 }
