@@ -1296,7 +1296,7 @@ static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
 
 static void gles_find_box(void)
 {
-    int w = g_fbo_w, h = g_fbo_h, r[4], sub[4], sub_on = 0, need = SDL_max(BOX_STRIP * h, w) * 4;
+    int w = g_fbo_w, h = g_fbo_h, r[4], sub[4], sub_on = 0, kind = 0, need = SDL_max(BOX_STRIP * h, w) * 4;
     if (w <= 2 * BOX_STRIP || h <= 0 || !touchpad_shown()) { touchpad_box_set(0, NULL, NULL); return; }
     if (need > g_box_cap) {
         uint8_t *nb = (uint8_t *)realloc(g_box_buf, (size_t)need);
@@ -1305,9 +1305,18 @@ static void gles_find_box(void)
         g_box_cap = need;
     }
     p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    if (find_panel(w, h, r)) touchpad_box_set(TOUCH_BOX_PANEL, r, NULL);
-    else if (find_menu(w, h, r, sub, &sub_on)) touchpad_box_set(TOUCH_BOX_MENU, r, sub_on ? sub : NULL);
-    else touchpad_box_set(0, NULL, NULL);
+    if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
+    else if (find_menu(w, h, r, sub, &sub_on)) kind = TOUCH_BOX_MENU;
+    touchpad_box_set(kind, kind ? r : NULL, kind == TOUCH_BOX_MENU && sub_on ? sub : NULL);
+    if (getenv("WA_TRACE_BOX")) {                      /* what each frame shows */
+        static int last[6];
+        int now[6] = { kind, kind ? r[0] : 0, kind ? r[1] : 0, kind ? r[2] : 0, kind ? r[3] : 0,
+                       kind == TOUCH_BOX_MENU && sub_on };
+        if (memcmp(now, last, sizeof(now)))
+            port_log("[BOX] kind %d %d,%d..%d,%d sub %d -> shown %d\n", now[0], now[1], now[2], now[3],
+                     now[4], now[5], touchpad_box_rect(r));
+        memcpy(last, now, sizeof(now));
+    }
 }
 
 /* The touch buttons over the frame (window units, top-down), on unit 0, with

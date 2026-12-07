@@ -446,6 +446,7 @@ W32(dsb_SetVolume)
     int32_t v = (int32_t)ARG(1);
     LOCKED_SND(2)
     if (v > 0 || v < -10000) DONE(2, DSERR_INVALIDPARAM);
+    if (g_trace_ds && v != s->vol) port_log("[DSOUND] %08X volume %d (1/100 dB)\n", s->obj, v);
     s->vol = v;
     snd_gains(s);
     DONE(2, DS_OK);

@@ -39,7 +39,7 @@ typedef struct {
     int glyph, anchor;
     float dx, dy, r;
     SDL_Scancode key;                         /* 0: the right mouse button */
-    int dpad;                                 /* a finger can slide between these */
+    int dpad;                                 /* one of the stick's arrows (touchpad_finger) */
     /* state */
     int down;
     int lifted;                               /* finger up, key still down until MIN_HOLD_MS */
@@ -64,6 +64,8 @@ static Button g_btn[] = {
     { G_NEXT, A_TR, 1.0f, 1.0f, 0.45f, SDL_SCANCODE_TAB, 0 },
 };
 #define N_BTN ((int)SDL_arraysize(g_btn))
+static SDL_FingerID g_stick_f;                /* the finger on the arrows (touchpad_finger) */
+static int g_stick_on;
 
 static float g_ww, g_wh;                      /* the window, in SDL window units */
 static int g_shown;
@@ -86,12 +88,44 @@ static int g_bsub[4], g_bsub_on;              /* the menu's "are you sure?" box,
 #define MENU_SUB_H 56                         /* room kept for that box below the menu */
 #define MENU_LINE1 19                         /* the menu's first line: border to the line's end */
 
+/* WA opens (and closes) its boxes with a short animation: the border is found every frame
+ * but moves and grows, and a copy drawn from it jumps about. A box counts once it has kept
+ * still for BOX_STILL frames; then it may move a little (WA's arrow on its border). */
+#define BOX_STILL 3
+#define BOX_SLACK 4                           /* pixels an edge may move and still be "still" */
+static int g_cand_kind, g_cand[4], g_cand_n;  /* what the last frames showed, for how many */
+static int g_sub_cand[4], g_sub_n;
+
+static int rect_near(const int *a, const int *b, int slack)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (SDL_abs(a[i] - b[i]) > slack) return 0;
+    return 1;
+}
+
 void touchpad_box_set(int kind, const int *rect, const int *sub)
 {
+    int same = kind && kind == g_cand_kind && rect_near(rect, g_cand, BOX_SLACK);
+    g_cand_n = same ? g_cand_n + 1 : (kind ? 1 : 0);
+    g_cand_kind = kind;
+    if (kind) memcpy(g_cand, rect, sizeof(g_cand));
+    if (!kind || (g_cand_n < BOX_STILL && !(g_found == kind && rect_near(rect, g_brect, BOX_SLACK)))) {
+        g_found = 0;
+        g_bsub_on = 0;
+        g_sub_n = 0;
+        return;
+    }
     g_found = kind;
-    if (kind) memcpy(g_brect, rect, sizeof(g_brect));
-    g_bsub_on = kind && sub;
-    if (g_bsub_on) memcpy(g_bsub, sub, sizeof(g_bsub));
+    memcpy(g_brect, rect, sizeof(g_brect));
+    g_sub_n = sub ? (g_sub_n && rect_near(sub, g_sub_cand, BOX_SLACK) ? g_sub_n + 1 : 1) : 0;
+    if (sub) memcpy(g_sub_cand, sub, sizeof(g_sub_cand));
+    if (g_sub_n >= BOX_STILL || (g_bsub_on && sub && rect_near(sub, g_bsub, BOX_SLACK))) {
+        g_bsub_on = 1;
+        memcpy(g_bsub, sub, sizeof(g_bsub));
+    } else {
+        g_bsub_on = 0;
+    }
 }
 
 int touchpad_box_rect(int *rect)
@@ -298,6 +332,7 @@ void touchpad_release_all(void)
 {
     int i;
     for (i = 0; i < N_BTN; i++) press(&g_btn[i], 0);
+    g_stick_on = 0;
 }
 
 /* The button under (x, y), a little more generous than its disc; -1 if none. */
@@ -332,10 +367,80 @@ int touchpad_update(float ww, float wh)
     return shown;
 }
 
+/* The four arrows are one stick: a finger on them keeps the arrows of its direction from
+ * the middle down, diagonals included (two arrows: the jet pack, the rope, aiming while
+ * walking), wherever it slides. Straight directions get the wider share. */
+#define STICK_DEAD 0.3f                       /* the middle, in units U: no arrow */
+
+static void stick_centre(float *cx, float *cy, float *reach)
+{
+    float u = g_wh / 8.0f;
+    *cx = DPAD_X * u;
+    *cy = g_wh - DPAD_Y * u;
+    *reach = (DPAD_STEP + 0.62f * 1.25f) * u;
+}
+
+/* Arrows for a point, as bits of the d-pad buttons (0 left, 1 right, 2 up, 3 down). */
+static int stick_dir(float x, float y)
+{
+    /* From 0 degrees (right) counter-clockwise: 60 degrees per straight direction, 30 per
+     * diagonal. */
+    static const struct { float to; int mask; } dirs[] = {
+        { 30, 2 }, { 60, 2 | 4 }, { 120, 4 }, { 150, 1 | 4 }, { 210, 1 }, { 240, 1 | 8 },
+        { 300, 8 }, { 330, 2 | 8 }, { 360, 2 },
+    };
+    float cx, cy, reach, a, dx, dy;
+    int i;
+    stick_centre(&cx, &cy, &reach);
+    dx = x - cx;
+    dy = y - cy;
+    if (sqrtf(dx * dx + dy * dy) < STICK_DEAD * g_wh / 8.0f) return 0;
+    a = atan2f(-dy, dx) * 180.0f / 3.14159265f;              /* 0 right, 90 up */
+    if (a < 0) a += 360.0f;
+    for (i = 0; a >= dirs[i].to && i < (int)SDL_arraysize(dirs) - 1; i++) {}
+    return dirs[i].mask;
+}
+
+static void stick_apply(SDL_FingerID id, int mask)
+{
+    int k;
+    for (k = 0; k < 4; k++) {
+        Button *b = &g_btn[k];
+        int want = (mask >> k) & 1;
+        if (want && (!b->down || b->lifted)) {
+            b->finger = id;
+            if (b->lifted) b->lifted = 0;
+            else press(b, 1);
+        } else if (!want && b->down && !b->lifted) {
+            if (SDL_GetTicks() - b->t_down < MIN_HOLD_MS) b->lifted = 1;   /* touchpad_update */
+            else press(b, 0);
+        }
+    }
+}
+
 int touchpad_finger(int type, SDL_FingerID id, float x, float y)
 {
     int i, j;
     if (!g_shown) return 0;
+    if (g_stick_on && id == g_stick_f) {
+        if (type == SDL_EVENT_FINGER_MOTION && !g_box) {
+            stick_apply(id, stick_dir(x, y));
+        } else if (type != SDL_EVENT_FINGER_MOTION) {
+            stick_apply(id, 0);
+            g_stick_on = 0;
+        }
+        return 1;
+    }
+    if (type == SDL_EVENT_FINGER_DOWN && !g_stick_on && !g_box) {
+        float cx, cy, reach;
+        stick_centre(&cx, &cy, &reach);
+        if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= reach * reach) {
+            g_stick_on = 1;
+            g_stick_f = id;
+            stick_apply(id, stick_dir(x, y));
+            return 1;
+        }
+    }
     for (i = 0; i < N_BTN; i++)
         if (g_btn[i].down && !g_btn[i].lifted && g_btn[i].finger == id) break;
     if (type == SDL_EVENT_FINGER_DOWN) {
@@ -348,17 +453,7 @@ int touchpad_finger(int type, SDL_FingerID id, float x, float y)
         return 1;
     }
     if (i == N_BTN) return 0;
-    if (type == SDL_EVENT_FINGER_MOTION) {
-        if (g_btn[i].dpad) {                                /* slide from one arrow to another */
-            j = hit(x, y, 1);
-            if (j >= 0 && j != i && (!g_btn[j].down || g_btn[j].lifted)) {
-                press(&g_btn[i], 0);
-                g_btn[j].finger = id;
-                press(&g_btn[j], 1);
-            }
-        }
-        return 1;
-    }
+    if (type == SDL_EVENT_FINGER_MOTION) return 1;
     if (SDL_GetTicks() - g_btn[i].t_down < MIN_HOLD_MS) g_btn[i].lifted = 1;   /* touchpad_update */
     else press(&g_btn[i], 0);                               /* up or cancelled */
     return 1;

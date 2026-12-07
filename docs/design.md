@@ -394,7 +394,15 @@ SDLActivity Java classes.
   d-pad (walk, aim), fire (held: power), jump, high jump, weapons (right button), match menu
   (Esc) and next worm (Tab), several fingers at once. A button stays down at least 90 ms: WA
   reads keys once a frame, and a quick tap would come and go unseen. They show while WA hides
-  its cursor outside the 640x480 frontend.
+  its cursor outside the 640x480 frontend. The four arrows are one stick: a finger on them
+  holds the arrows of its direction from their middle, wherever it slides, diagonals as two
+  arrows (jet pack, rope, aiming while walking); straight directions get 60 degrees each,
+  diagonals 30, and the middle presses nothing.
+- WA opens and closes its boxes (panel, menu, "are you sure?") with a short animation: found
+  in every frame, they move and grow. `touchpad.c` takes a box only once it has kept still
+  for 3 frames (edges within 4 px: WA's arrow may sit on the border), so the large copy shows
+  once WA's box is up and goes at the first frame of its closing. `WA_TRACE_BOX=1` logs what
+  each frame shows.
 - Weapon panel: in a match WA takes the mouse from WM_MOUSEMOVE and puts it back in the middle
   with SetCursorPos; its panel cursor adds up the moves and stops at the panel's edges. A move
   WA sees whole goes at most half the window from the middle, so longer ones go in pieces.
