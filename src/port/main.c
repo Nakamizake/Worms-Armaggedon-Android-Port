@@ -257,6 +257,20 @@ int main(int argc, char **argv)
     snprintf(g_host_game_dir, sizeof(g_host_game_dir), "%s/game", files);
     snprintf(g_host_data_dir, sizeof(g_host_data_dir), "%s/data", files);
     SDL_CreateDirectory(g_host_data_dir);
+    {
+        /* A folder left by an earlier install can belong to its old uid: then keep the
+         * data (registry, ini, logs) in internal storage instead. */
+        FILE *t;
+        snprintf(probe, sizeof(probe), "%s/.write_test", g_host_data_dir);
+        t = fopen(probe, "w");
+        if (t) {
+            fclose(t);
+            remove(probe);
+        } else if (internal) {
+            snprintf(g_host_data_dir, sizeof(g_host_data_dir), "%s/data", internal);
+            SDL_CreateDirectory(g_host_data_dir);
+        }
+    }
     g_log_lock = SDL_CreateMutex();
     open_log();                                             /* the unpacking below logs too */
     if (internal) {

@@ -7,7 +7,7 @@
 # The game data is NOT in that APK: tools/android_run.sh copies it to the app's files/game.
 #
 # WA_BUNDLE_GAME=1: local/apk/wa_port_full.apk instead, carrying the game folder
-# (WA_GAME_DIR, default the Steam install) as assets/game.tar; the app unpacks it into
+# (WA_GAME_DIR, default the Steam install) as assets/game.tar (deflated); the app unpacks it into
 # its files/game on first start. For the owner's own tests only: it holds the game, so it
 # stays in local/ (git-ignored) and is never published or shared.
 set -e
