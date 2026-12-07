@@ -297,4 +297,6 @@ gets the map thumbnail, both mark ready and the host starts. Their replays give 
   so `src/host/colorres.c` does its own version: free entries by count x distance^2 over a
   5-bit histogram, Floyd-Steinberg to the nearest entry. `tools/lmbref` (`cres`) runs the real
   call, `crestest` ours: about 30% of pixels identical, lower colour error than LEAD's.
-  Open: a game in a WormNET room (user test).
+  With that the user joined a stranger's 7-player WormNET game (host and players on the
+  original game, colour map) and played until their own turn: three turns of others replayed
+  on the port without an error, the port's log has no warning. Phase 5 done.
