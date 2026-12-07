@@ -504,7 +504,61 @@ W32(MessageBoxA)
     RET(4, r);
 }
 
+/* ---- clipboard: text only (CF_TEXT 1, CF_OEMTEXT 7, CF_UNICODETEXT 13), on SDL's.
+   WA pastes into the chat and copies chat or scheme text. Guest text is Windows-1252,
+   taken as Latin-1 here (0x80-0x9F as is). ---- */
+
+static uint32_t g_clip_data;    /* the last block GetClipboardData gave: the clipboard owns it */
+
+static int clip_text_format(uint32_t f) { return f == 1 || f == 7 || f == 13; }
+
+W32(OpenClipboard) { RET(1, 1); }
+W32(CloseClipboard) { RET(0, 1); }
+W32(EmptyClipboard) { RET(0, 1); }
+W32(IsClipboardFormatAvailable) { RET(1, clip_text_format(ARG(0)) && SDL_HasClipboardText()); }
+
+W32(GetClipboardData)
+{
+    uint32_t f = ARG(0), n = 0, i, cp, va;
+    char *u, *s;
+    if (!clip_text_format(f) || !(u = SDL_GetClipboardText())) RET(1, 0);
+    for (s = u; (cp = SDL_StepUTF8((const char **)&s, NULL)) != 0; ) n++;
+    va = guest_malloc((n + 1) * (f == 13 ? 2 : 1), 1);
+    for (s = u, i = 0; va && i < n; i++) {
+        cp = SDL_StepUTF8((const char **)&s, NULL);
+        if (f == 13) MEM16(va + 2 * i) = (uint16_t)(cp > 0xFFFF ? '?' : cp);
+        else MEM8(va + i) = (uint8_t)(cp > 0xFF ? '?' : cp);
+    }
+    SDL_free(u);
+    if (g_clip_data) guest_free(g_clip_data);
+    g_clip_data = va;
+    RET(1, va);
+}
+
+W32(SetClipboardData)
+{
+    uint32_t f = ARG(0), h = ARG(1), size, i;
+    char *u, *p;
+    if (!clip_text_format(f) || !h) RET(2, 0);
+    size = guest_msize(h);
+    if (!(u = p = (char *)SDL_malloc((size_t)size * 3 + 1))) RET(2, 0);
+    for (i = 0; i < size; i += f == 13 ? 2 : 1) {
+        uint32_t cp = f == 13 ? (i + 1 < size ? MEM16(h + i) : 0) : MEM8(h + i);
+        if (!cp) break;
+        if (cp < 0x80) *p++ = (char)cp;
+        else if (cp < 0x800) { *p++ = (char)(0xC0 | cp >> 6); *p++ = (char)(0x80 | (cp & 63)); }
+        else { *p++ = (char)(0xE0 | cp >> 12); *p++ = (char)(0x80 | (cp >> 6 & 63)); *p++ = (char)(0x80 | (cp & 63)); }
+    }
+    *p = 0;
+    SDL_SetClipboardText(u);
+    SDL_free(u);
+    guest_free(h);                              /* the clipboard owns it now */
+    RET(2, h);
+}
+
 const W32Export w32_user32_exports[] = {
+    X(OpenClipboard, 1), X(CloseClipboard, 0), X(EmptyClipboard, 0), X(IsClipboardFormatAvailable, 1),
+    X(GetClipboardData, 1), X(SetClipboardData, 2),
     X(RegisterWindowMessageA, 1), X(RegisterClipboardFormatA, 1), X(GetSystemMetrics, 1),
     X(GetDC, 1), X(GetWindowDC, 1), X(ReleaseDC, 2), X(GetSysColor, 1), X(GetSysColorBrush, 1),
     X(LoadCursorA, 2), X(LoadIconA, 2), X(LoadImageA, 6), X(LoadBitmapA, 2), X(DestroyIcon, 1), X(SetCursor, 1),

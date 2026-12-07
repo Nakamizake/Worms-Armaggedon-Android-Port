@@ -9,6 +9,9 @@ typedef struct {
     uint32_t bitmap, brush, pen, font, palette;
     uint32_t text_color, bk_color;
     int bk_mode;
+    int cur_x, cur_y;       /* MoveToEx / LineTo */
+    void *saved;            /* SaveDC stack: GdiDC copies */
+    int nsaved;
 } GdiDC;
 
 /* Pens, brushes, fonts, bitmaps, palettes: one H_GDI handle type. */

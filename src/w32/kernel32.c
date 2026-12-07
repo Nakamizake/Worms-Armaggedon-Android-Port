@@ -783,6 +783,21 @@ W32(GetThreadLocale) { RET(0, USER_LCID); }
 W32(ConvertDefaultLocale) { RET(1, ARG(0) ? ARG(0) : USER_LCID); }
 W32(IsValidLocale) { RET(2, 1); }
 
+/* GetComputerNameA: the host's name on the PC, "WA-PORT" elsewhere (WA shows it in LAN games). */
+W32(GetComputerNameA)
+{
+    const char *name = getenv("COMPUTERNAME");
+    uint32_t n, cap = MEM32(ARG(1));
+    if (!name || !*name) name = "WA-PORT";
+    n = (uint32_t)SDL_strlen(name);
+    if (n > 15) n = 15;                                     /* MAX_COMPUTERNAME_LENGTH */
+    if (cap < n + 1) { MEM32(ARG(1)) = n + 1; set_last_error(111); RET(2, 0); }   /* ERROR_BUFFER_OVERFLOW */
+    memcpy(ARGP(0), name, n);
+    MEM8(ARG(0) + n) = 0;
+    MEM32(ARG(1)) = n;
+    RET(2, 1);
+}
+
 /* GetLocaleInfoA: the values of the one locale we report (pt-BR, ANSI 1252). The CRT asks
    for the ANSI code page when text is typed (chat). */
 W32(GetLocaleInfoA)
@@ -980,6 +995,7 @@ const W32Export w32_kernel32_exports_core[] = {
     X(FreeResource, 1),
     X(GetACP, 0), X(GetOEMCP, 0), X(IsValidCodePage, 1), X(GetCPInfo, 2),
     X(GetUserDefaultLCID, 0), X(GetSystemDefaultLCID, 0), X(GetThreadLocale, 0), X(GetLocaleInfoA, 4),
+    X(GetComputerNameA, 2),
     X(ConvertDefaultLocale, 1), X(IsValidLocale, 2),
     X(MultiByteToWideChar, 6), X(WideCharToMultiByte, 8), X(GetStringTypeW, 4),
     X(GetStringTypeA, 5), X(LCMapStringW, 6), X(LCMapStringA, 6),

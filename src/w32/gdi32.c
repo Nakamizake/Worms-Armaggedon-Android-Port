@@ -22,6 +22,7 @@ void gdi_dc_free(uint32_t hdc)
 {
     GdiDC *dc = (GdiDC *)handle_get(hdc, H_DC);
     if (!dc) return;
+    SDL_free(dc->saved);
     SDL_free(dc);
     handle_free(hdc);
 }
@@ -214,6 +215,9 @@ W32(GetObjectA)
         if (n >= 4) MEM32(p) = (uint32_t)-(o->style ? o->style * 96 / 72 : 13);
         if (n >= 60) snprintf((char *)G2H(p + 28), 32, "MS Sans Serif");
         RET(3, SDL_min(n, 60u));
+    case GDI_PALETTE:                                       /* a WORD: the entry count */
+        if (p && n >= 2) MEM16(p) = (uint16_t)o->ncolors;
+        RET(3, 2);
     default:
         port_log("[GDI] GetObjectA on kind %d\n", o->kind);
         RET(3, 0);
@@ -247,6 +251,7 @@ W32(SelectObject)
     case GDI_BRUSH: slot = &dc->brush; break;
     case GDI_PEN: slot = &dc->pen; break;
     case GDI_FONT: slot = &dc->font; break;
+    case GDI_PALETTE: slot = &dc->palette; break;
     default: RET(2, 0);
     }
     old = *slot;
@@ -410,6 +415,239 @@ W32(SetStretchBltMode) { RET(2, 1); }
 W32(SetROP2) { RET(2, 13); }
 W32(SetTextAlign) { RET(2, 0); }
 
+/* ---- palettes (the map editor: a 2-colour logical palette selected into its DCs) ---- */
+
+W32(CreatePalette)                              /* LOGPALETTE {version, count, {R, G, B, flags}...} */
+{
+    uint32_t lp = ARG(0), h = gdi_obj_new(GDI_PALETTE, 0, 0, 0);
+    GdiObj *o = gdi_obj(h);
+    int i, n = SDL_min((int)MEM16(lp + 2), 256);
+    for (i = 0; i < n; i++)
+        o->colors[i] = (uint32_t)MEM8(lp + 4 + 4 * i) << 16 | (uint32_t)MEM8(lp + 5 + 4 * i) << 8 | MEM8(lp + 6 + 4 * i);
+    o->ncolors = n;
+    RET(1, h);
+}
+
+static uint32_t palette_entries(uint32_t hpal, uint32_t start, uint32_t n, uint32_t buf, int set)
+{
+    GdiObj *o = gdi_obj(hpal);
+    uint32_t i;
+    if (!o || o->kind != GDI_PALETTE) return 0;
+    if (!buf) return (uint32_t)o->ncolors;
+    for (i = 0; i < n && start + i < (uint32_t)o->ncolors; i++) {
+        uint32_t e = buf + 4 * i, *c = &o->colors[start + i];
+        if (set) *c = (uint32_t)MEM8(e) << 16 | (uint32_t)MEM8(e + 1) << 8 | MEM8(e + 2);
+        else { MEM8(e) = (uint8_t)(*c >> 16); MEM8(e + 1) = (uint8_t)(*c >> 8); MEM8(e + 2) = (uint8_t)*c; MEM8(e + 3) = 0; }
+    }
+    return i;
+}
+W32(GetPaletteEntries) { RET(4, palette_entries(ARG(0), ARG(1), ARG(2), ARG(3), 0)); }
+W32(SetPaletteEntries) { RET(4, palette_entries(ARG(0), ARG(1), ARG(2), ARG(3), 1)); }
+
+W32(SelectPalette)
+{
+    GdiDC *dc = (GdiDC *)handle_get(ARG(0), H_DC);
+    GdiObj *o = gdi_obj(ARG(1));
+    uint32_t old;
+    if (!dc || !o || o->kind != GDI_PALETTE) RET(3, 0);
+    old = dc->palette ? dc->palette : stock_object(15);
+    dc->palette = ARG(1);
+    RET(3, old);
+}
+W32(RealizePalette) { RET(1, 0); }              /* no palette device: nothing to map */
+W32(SetSystemPaletteUse) { RET(2, 1); }         /* SYSPAL_STATIC */
+
+/* ---- drawing on memory DCs: lines, ellipses, flood fill, pixels ---- */
+
+/* A COLORREF as a pixel value of the DC's bitmap. PALETTEINDEX goes through the DC's
+   logical palette, as GDI does for DIB sections. */
+static uint32_t dc_pixel(GdiDC *dc, GdiObj *bm, uint32_t cr)
+{
+    uint32_t rgb = (cr & 0xFF) << 16 | (cr & 0xFF00) | (cr >> 16 & 0xFF);
+    if (cr >> 24 == 1) {
+        GdiObj *pal = gdi_obj(dc->palette);
+        uint32_t i = cr & 0xFFFF;
+        if (pal && pal->kind == GDI_PALETTE && (int)i < pal->ncolors) rgb = pal->colors[i];
+        else return bm->bpp <= 8 ? i : 0;
+    }
+    return bm->bpp <= 8 ? bm_match(bm, rgb) : rgb;
+}
+
+/* The pixel value of the selected pen or brush, or -1 for a null one (style 5 / 1). */
+static int64_t dc_tool(GdiDC *dc, GdiObj *bm, int pen)
+{
+    GdiObj *o = gdi_obj(pen ? dc->pen : dc->brush);
+    if (!o) return dc_pixel(dc, bm, pen ? 0x000000u : 0xFFFFFFu);  /* BLACK_PEN, WHITE_BRUSH */
+    if (o->style == (pen ? 5 : 1)) return -1;
+    return dc_pixel(dc, bm, o->color);
+}
+
+static void plot(GdiObj *bm, int x, int y, uint32_t v)
+{
+    if (x >= 0 && y >= 0 && x < bm->bw && y < bm->bh) bm_put(bm, x, y, v);
+}
+
+W32(MoveToEx)
+{
+    DCARG(4);
+    if (ARG(3)) { MEM32(ARG(3)) = (uint32_t)dc->cur_x; MEM32(ARG(3) + 4) = (uint32_t)dc->cur_y; }
+    dc->cur_x = (int)ARG(1);
+    dc->cur_y = (int)ARG(2);
+    RET(4, 1);
+}
+
+W32(LineTo)                                     /* Bresenham, the end point left out */
+{
+    GdiObj *bm;
+    int64_t v;
+    int x0, y0, x1 = (int)ARG(1), y1 = (int)ARG(2), dx, dy, sx, sy, err, w, i, j;
+    DCARG(3);
+    x0 = dc->cur_x; y0 = dc->cur_y;
+    dc->cur_x = x1; dc->cur_y = y1;
+    if (!(bm = dc_bitmap(ARG(0))) || (v = dc_tool(dc, bm, 1)) < 0) RET(3, 1);
+    w = gdi_obj(dc->pen) ? SDL_max(gdi_obj(dc->pen)->width, 1) : 1;
+    dx = SDL_abs(x1 - x0); dy = -SDL_abs(y1 - y0);
+    sx = x0 < x1 ? 1 : -1; sy = y0 < y1 ? 1 : -1;
+    err = dx + dy;
+    while (x0 != x1 || y0 != y1) {
+        for (j = 0; j < w; j++)
+            for (i = 0; i < w; i++) plot(bm, x0 - w / 2 + i, y0 - w / 2 + j, (uint32_t)v);
+        if (2 * err >= dy) { err += dy; x0 += sx; }
+        if (2 * err <= dx) { err += dx; y0 += sy; }
+    }
+    RET(3, 1);
+}
+
+/* Columns [*x0, *x1] of the ellipse inside (l, t, r, b) on row y; 0 when the row misses it. */
+static int ellipse_row(int l, int t, int r, int b, int y, int *x0, int *x1)
+{
+    double rx = (r - l) / 2.0, ry = (b - t) / 2.0, cx = (l + r) / 2.0, cy = (t + b) / 2.0;
+    double dy = (y + 0.5 - cy) / ry, half;
+    if (rx <= 0 || ry <= 0 || dy * dy > 1.0) return 0;
+    half = rx * SDL_sqrt(1.0 - dy * dy);
+    *x0 = (int)SDL_ceil(cx - half - 0.5);
+    *x1 = (int)SDL_floor(cx + half - 0.5);
+    return *x0 <= *x1;
+}
+
+W32(Ellipse)
+{
+    int l = (int)ARG(1), t = (int)ARG(2), r = (int)ARG(3), b = (int)ARG(4), x, y, a0, a1, p0, p1, n0, n1, hp, hn;
+    GdiObj *bm;
+    int64_t fill, pen;
+    DCARG(5);
+    if (!(bm = dc_bitmap(ARG(0)))) RET(5, 1);
+    fill = dc_tool(dc, bm, 0);
+    pen = dc_tool(dc, bm, 1);
+    for (y = t; y < b; y++) {
+        if (y < 0 || y >= bm->bh || !ellipse_row(l, t, r, b, y, &a0, &a1)) continue;
+        hp = ellipse_row(l, t, r, b, y - 1, &p0, &p1);
+        hn = ellipse_row(l, t, r, b, y + 1, &n0, &n1);
+        for (x = a0; x <= a1; x++) {
+            int edge = x == a0 || x == a1 || !hp || !hn || x < p0 || x > p1 || x < n0 || x > n1;
+            if (edge && pen >= 0) plot(bm, x, y, (uint32_t)pen);
+            else if (fill >= 0) plot(bm, x, y, (uint32_t)fill);
+        }
+    }
+    RET(5, 1);
+}
+
+W32(GetPixel)
+{
+    GdiObj *bm = dc_bitmap(ARG(0));
+    int x = (int)ARG(1), y = (int)ARG(2);
+    uint32_t rgb;
+    if (!bm || x < 0 || y < 0 || x >= bm->bw || y >= bm->bh) RET(3, 0xFFFFFFFFu);   /* CLR_INVALID */
+    rgb = bm_get(bm, x, y, 0);
+    RET(3, (rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 0xFF));
+}
+
+/* ExtFloodFill(hdc, x, y, color, type): FLOODFILLSURFACE (1) fills the area of that colour,
+   FLOODFILLBORDER (0) everything up to it; with the DC's brush. Scanline fill. */
+W32(ExtFloodFill)
+{
+    GdiObj *bm;
+    int64_t fill;
+    uint32_t key, *stack = NULL, *seen = NULL;
+    int x = (int)ARG(1), y = (int)ARG(2), surface = ARG(4) == 1, n = 0, cap = 0, w, h, ok = 0;
+    DCARG(5);
+    bm = dc_bitmap(ARG(0));
+    if (!bm || x < 0 || y < 0 || x >= bm->bw || y >= bm->bh || (fill = dc_tool(dc, bm, 0)) < 0) RET(5, 0);
+    w = bm->bw; h = bm->bh;
+    key = dc_pixel(dc, bm, ARG(3));
+#define FF_IN(px, py) ((bm_get(bm, px, py, 1) == key) == surface && \
+                       !(seen[((py) * w + (px)) >> 5] >> (((py) * w + (px)) & 31) & 1))
+    seen = (uint32_t *)SDL_calloc(((size_t)w * h + 31) / 32, 4);
+    if (!seen) RET(5, 0);
+    if (!FF_IN(x, y)) goto done;
+    ok = 1;
+#define FF_PUSH(px, py) do { if (n == cap) { cap = cap ? cap * 2 : 1024; \
+        stack = (uint32_t *)SDL_realloc(stack, (size_t)cap * 4); } stack[n++] = (uint32_t)(py) * (uint32_t)w + (uint32_t)(px); } while (0)
+    FF_PUSH(x, y);
+    while (n && stack) {
+        uint32_t s = stack[--n];
+        int sx = (int)(s % (uint32_t)w), sy = (int)(s / (uint32_t)w), x0 = sx, x1 = sx, i;
+        if (!FF_IN(sx, sy)) continue;
+        while (x0 > 0 && FF_IN(x0 - 1, sy)) x0--;
+        while (x1 < w - 1 && FF_IN(x1 + 1, sy)) x1++;
+        for (i = x0; i <= x1; i++) {
+            seen[(sy * w + i) >> 5] |= 1u << ((sy * w + i) & 31);
+            bm_put(bm, i, sy, (uint32_t)fill);
+        }
+        for (i = x0; i <= x1; i++) {
+            if (sy > 0 && FF_IN(i, sy - 1) && (i == x0 || !FF_IN(i - 1, sy - 1))) FF_PUSH(i, sy - 1);
+            if (sy < h - 1 && FF_IN(i, sy + 1) && (i == x0 || !FF_IN(i - 1, sy + 1))) FF_PUSH(i, sy + 1);
+        }
+    }
+#undef FF_PUSH
+#undef FF_IN
+done:
+    SDL_free(stack);
+    SDL_free(seen);
+    RET(5, ok);
+}
+
+/* ---- DC stack and clipping (no clip regions: everything is visible) ---- */
+
+W32(SaveDC)
+{
+    GdiDC *copy;
+    DCARG(1);
+    copy = (GdiDC *)SDL_realloc(dc->saved, (size_t)(dc->nsaved + 1) * sizeof(GdiDC));
+    if (!copy) RET(1, 0);
+    dc->saved = copy;
+    copy[dc->nsaved] = *dc;
+    RET(1, (uint32_t)++dc->nsaved);
+}
+
+W32(RestoreDC)
+{
+    GdiDC *saved;
+    int n = (int)ARG(1), level, nsaved;
+    DCARG(2);
+    level = n < 0 ? dc->nsaved + 1 + n : n;
+    if (level < 1 || level > dc->nsaved) RET(2, 0);
+    saved = (GdiDC *)dc->saved;
+    nsaved = level - 1;
+    *dc = saved[level - 1];
+    dc->saved = saved;
+    dc->nsaved = nsaved;
+    RET(2, 1);
+}
+
+W32(PtVisible) { RET(3, 1); }
+W32(RectVisible) { RET(2, 1); }
+
+W32(GetClipBox)
+{
+    GdiObj *bm = dc_bitmap(ARG(0));
+    int w, h;
+    if (bm) { w = bm->bw; h = bm->bh; } else w32_screen_size(&w, &h);
+    MEM32(ARG(1)) = 0; MEM32(ARG(1) + 4) = 0;
+    MEM32(ARG(1) + 8) = (uint32_t)w; MEM32(ARG(1) + 12) = (uint32_t)h;
+    RET(2, 2);                                  /* SIMPLEREGION */
+}
+
 /* ---- icons and cursors from bitmaps: ICONINFO {fIcon, xHotspot, yHotspot, hbmMask, hbmColor} ---- */
 
 W32(CreateIconIndirect)
@@ -485,6 +723,10 @@ const W32Export w32_gdi32_exports[] = {
     X(GetDIBColorTable, 4), X(SetDIBColorTable, 4), X(BitBlt, 9), X(StretchBlt, 11),
     X(SetBkColor, 2), X(GetBkColor, 1), X(SetTextColor, 2), X(GetTextColor, 1), X(SetBkMode, 2),
     X(GetBkMode, 1), X(SetStretchBltMode, 2), X(SetROP2, 2), X(SetTextAlign, 2),
+    X(CreatePalette, 1), X(GetPaletteEntries, 4), X(SetPaletteEntries, 4), X(SelectPalette, 3),
+    X(RealizePalette, 1), X(SetSystemPaletteUse, 2), X(MoveToEx, 4), X(LineTo, 3), X(Ellipse, 5),
+    X(GetPixel, 3), X(ExtFloodFill, 5), X(SaveDC, 1), X(RestoreDC, 2), X(PtVisible, 3),
+    X(RectVisible, 2), X(GetClipBox, 2),
     XEND
 };
 
