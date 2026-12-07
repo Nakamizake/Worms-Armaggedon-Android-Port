@@ -1006,6 +1006,12 @@ W32(ShowWindow)
     uint32_t cmd = ARG(1), was;
     WARG(2);
     was = (w->style & WS_VISIBLE) != 0;
+#ifdef __ANDROID__
+    /* No taskbar to bring a minimised game back from: the window stays, and WA is brought
+     * back in a moment as from the taskbar (message.c). Its menu's "Minimise game" is
+     * dimmed for touch; this is for a mouse. */
+    if ((cmd == 2 || cmd == 6 || cmd == 7) && !(w->style & WS_CHILD)) { user_restore_later(ARG(0)); RET(2, was); }
+#endif
     switch (cmd) {
     case 0: wnd_show(w, 0); break;                                  /* SW_HIDE */
     case 2: case 6: case 7: w->style |= WS_MINIMIZE; wnd_show(w, cmd != 6); break;

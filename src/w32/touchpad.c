@@ -67,71 +67,116 @@ static Button g_btn[] = {
 
 static float g_ww, g_wh;                      /* the window, in SDL window units */
 static int g_shown;
-static int g_panel;                           /* the weapon panel is up: the buttons step aside */
+static int g_box;                             /* a box of WA's is up (TOUCH_BOX_*): the buttons step aside */
 static int g_gw, g_gh;                        /* WA's frame, guest pixels */
 
-static int visible(const Button *b) { (void)b; return !g_panel; }
+static int visible(const Button *b) { (void)b; return !g_box; }
 
-/* The weapon panel, enlarged. WA draws it small at the frame's bottom-right corner;
- * opengl.c finds it in each frame of a match (its grey border, touchpad_panel_set), so
- * whether it is open and how tall it is (rows and the bottom line vary with the game)
- * come from WA itself. On a phone it is drawn again at the right of the screen, whole,
- * as large as the screen's height allows; a tap on it is a click on the panel itself
- * (message.c moves WA's cursor there). */
-static int g_found;                           /* the panel is in the last frame */
-static int g_prect[4];                        /* its border, frame pixels: x0, y0, x1, y1 inclusive */
+/* WA's small boxes in a match, enlarged: the weapon panel (bottom-right corner of the frame)
+ * and the match menu (Esc: at the left, with an "are you sure?" box below it at times).
+ * opengl.c finds them in each frame of a match by their borders (touchpad_box_set), so
+ * whether one is open and how large it is (the panel's rows vary with the game) come from
+ * WA itself. On a phone the box is drawn again, whole and large: the panel at the right of
+ * the screen, the menu in the middle. A tap on it is a click on the box itself (message.c
+ * moves WA's cursor there). The menu's first line, "Minimise game", is dimmed and takes no
+ * taps: a phone has no taskbar to bring the game back from. */
+static int g_found;                           /* TOUCH_BOX_* in the last frame, 0 for none */
+static int g_brect[4];                        /* its border, frame pixels: x0, y0, x1, y1 inclusive */
+static int g_bsub[4], g_bsub_on;              /* the menu's "are you sure?" box, when up */
+#define MENU_SUB_H 56                         /* room kept for that box below the menu */
+#define MENU_LINE1 19                         /* the menu's first line: border to the line's end */
 
-void touchpad_panel_set(int found, const int *rect)
+void touchpad_box_set(int kind, const int *rect, const int *sub)
 {
-    g_found = found;
-    if (found) memcpy(g_prect, rect, sizeof(g_prect));
+    g_found = kind;
+    if (kind) memcpy(g_brect, rect, sizeof(g_brect));
+    g_bsub_on = kind && sub;
+    if (g_bsub_on) memcpy(g_bsub, sub, sizeof(g_bsub));
 }
 
-int touchpad_panel_rect(int *rect)
+int touchpad_box_rect(int *rect)
 {
-    if (!g_found) return 0;
-    memcpy(rect, g_prect, sizeof(g_prect));
-    return 1;
+    if (g_found) memcpy(rect, g_brect, sizeof(g_brect));
+    return g_found;
 }
 
-static float panel_scale(float *x0, float *y0)
+/* Where the box goes on the screen: its frame area (the menu's with the room below it)
+ * at sc window units per frame pixel, top-left at (x0, y0). */
+static float box_scale(float *x0, float *y0)
 {
-    float pw = (float)(g_prect[2] - g_prect[0] + 1), ph = (float)(g_prect[3] - g_prect[1] + 1);
-    float sc = SDL_min(g_wh * 0.96f / ph, g_ww * 0.5f / pw);
-    *x0 = g_ww - pw * sc - g_wh * 0.02f;
+    float pw = (float)(g_brect[2] - g_brect[0] + 1), ph = (float)(g_brect[3] - g_brect[1] + 1), sc;
+    if (g_found == TOUCH_BOX_PANEL) {
+        sc = SDL_min(g_wh * 0.96f / ph, g_ww * 0.5f / pw);
+        *x0 = g_ww - pw * sc - g_wh * 0.02f;
+        *y0 = (g_wh - ph * sc) * 0.5f;
+        return sc;
+    }
+    ph += MENU_SUB_H;
+    sc = SDL_min(g_wh * 0.9f / ph, g_ww * 0.7f / pw);
+    *x0 = (g_ww - pw * sc) * 0.5f;
     *y0 = (g_wh - ph * sc) * 0.5f;
     return sc;
 }
 
-int touchpad_panel_quads(TouchQuad *q)
+static void frame_quad(TouchQuad *q, const int *r, float x0, float y0, float sc)
 {
-    float x0, y0, sc;
-    if (!g_panel || g_gw <= 0 || g_gh <= 0) return 0;
-    sc = panel_scale(&x0, &y0);
-    q->x = x0;
-    q->y = y0;
-    q->w = (float)(g_prect[2] - g_prect[0] + 1) * sc;
-    q->h = (float)(g_prect[3] - g_prect[1] + 1) * sc;
-    q->u0 = (float)g_prect[0] / (float)g_gw;          /* WA's frame: bottom-up texture */
-    q->u1 = (float)(g_prect[2] + 1) / (float)g_gw;
-    q->v0 = 1.0f - (float)g_prect[1] / (float)g_gh;
-    q->v1 = 1.0f - (float)(g_prect[3] + 1) / (float)g_gh;
+    q->x = x0 + (float)(r[0] - g_brect[0]) * sc;
+    q->y = y0 + (float)(r[1] - g_brect[1]) * sc;
+    q->w = (float)(r[2] - r[0] + 1) * sc;
+    q->h = (float)(r[3] - r[1] + 1) * sc;
+    q->u0 = (float)r[0] / (float)g_gw;                 /* WA's frame: bottom-up texture */
+    q->u1 = (float)(r[2] + 1) / (float)g_gw;
+    q->v0 = 1.0f - (float)r[1] / (float)g_gh;
+    q->v1 = 1.0f - (float)(r[3] + 1) / (float)g_gh;
     q->alpha = 1.0f;
-    return 1;
+    q->solid = 0;
 }
 
-int touchpad_panel_hit(float x, float y, int *gx, int *gy)
+int touchpad_box_quads(TouchQuad *q, int max)
 {
     float x0, y0, sc;
-    if (!g_found) return 0;
-    sc = panel_scale(&x0, &y0);
-    if (x < x0 || y < y0) return 0;
-    *gx = g_prect[0] + (int)((x - x0) / sc);
-    *gy = g_prect[1] + (int)((y - y0) / sc);
-    return *gx <= g_prect[2] && *gy <= g_prect[3];
+    int n = 0;
+    if (!g_box || g_gw <= 0 || g_gh <= 0 || max < 3) return 0;
+    sc = box_scale(&x0, &y0);
+    frame_quad(&q[n++], g_brect, x0, y0, sc);
+    if (g_box == TOUCH_BOX_MENU) {
+        q[n] = q[0];                                   /* "Minimise game", dimmed */
+        q[n].y = y0 + 2.0f * sc;
+        q[n].x += 2.0f * sc;
+        q[n].w -= 4.0f * sc;
+        q[n].h = (float)(MENU_LINE1 - 2) * sc;
+        q[n].alpha = 0.6f;
+        q[n].solid = 1;
+        n++;
+        if (g_bsub_on) frame_quad(&q[n++], g_bsub, x0, y0, sc);
+    }
+    return n;
 }
 
-int touchpad_panel_open(void) { return g_panel; }
+/* A point on the screen: on the box (frame pixels in gx, gy), on its dimmed line, or not. */
+int touchpad_box_hit(float x, float y, int *gx, int *gy)
+{
+    float x0, y0, sc;
+    const int *r = g_brect;
+    if (!g_found) return TOUCH_HIT_NONE;
+    sc = box_scale(&x0, &y0);
+    if (x < x0 || y < y0) return TOUCH_HIT_NONE;
+    *gx = g_brect[0] + (int)((x - x0) / sc);
+    *gy = g_brect[1] + (int)((y - y0) / sc);
+    if (g_found == TOUCH_BOX_MENU && g_bsub_on && *gy > g_brect[3]) r = g_bsub;
+    if (*gx < r[0] || *gx > r[2] || *gy < r[1] || *gy > r[3]) return TOUCH_HIT_NONE;
+    if (g_found == TOUCH_BOX_MENU && g_bsub_on && r == g_brect) return TOUCH_HIT_OFF;   /* WA waits for an answer */
+    if (g_found == TOUCH_BOX_MENU && r == g_brect && *gy < g_brect[1] + MENU_LINE1) return TOUCH_HIT_OFF;
+    return TOUCH_HIT_ON;
+}
+
+int touchpad_box_sub(int *rect)
+{
+    if (g_found == TOUCH_BOX_MENU && g_bsub_on) memcpy(rect, g_bsub, sizeof(g_bsub));
+    return g_found == TOUCH_BOX_MENU && g_bsub_on;
+}
+
+int touchpad_box_open(void) { return g_box; }
 int touchpad_shown(void) { return g_shown; }
 
 /* ------------------------------------------------------------------ */
@@ -281,7 +326,7 @@ int touchpad_update(float ww, float wh)
     g_gh = ch;
     if (!shown && g_shown) touchpad_release_all();
     g_shown = shown;
-    g_panel = shown && g_found;
+    g_box = shown ? g_found : 0;
     for (int i = 0; i < N_BTN; i++)
         if (g_btn[i].lifted && SDL_GetTicks() - g_btn[i].t_down >= MIN_HOLD_MS) press(&g_btn[i], 0);
     return shown;
@@ -336,6 +381,7 @@ int touchpad_quads(TouchQuad *q, int max)
         q[n].u1 = q[n].u0 + (float)CELL / ATLAS_W;
         q[n].v1 = q[n].v0 + (float)CELL / ATLAS_H;
         q[n].alpha = g_btn[i].down ? 0.9f : 0.5f;
+        q[n].solid = 0;
         n++;
     }
     return n;

@@ -726,19 +726,38 @@ static int g_touch_up_b = -1;
 static uint64_t g_touch_up_at;
 #define TOUCH_UP_MS    60                  /* a tap's release: WA also polls GetKeyState */
 
-/* The weapon panel in a match, for touch. WA's cursor there is its own: it adds up our
- * relative moves and stops at the panel's edges, so where it is we cannot know. A tap in
- * the panel pushes it into the panel's bottom-right corner (just inside the border that
- * opengl.c finds in the frame), moves it from there to the finger and clicks. In a match WA
- * takes the mouse from WM_MOUSEMOVE (it calls SetCursorPos now and then to put it back in the
- * middle): each step is one move, a frame or two apart. */
-#define PANEL_IN 2                         /* the corner: pixels inside the border's outer edge */
+/* WA's boxes in a match (the weapon panel, the match menu: touchpad.c draws them large),
+ * for touch. WA's cursor there is its own: it adds up our relative moves and stops at the
+ * box's edges, the "are you sure?" box's while that is up), so where it is we cannot know. A
+ * tap on a box pushes it into a known corner, moves it from there to the finger and clicks:
+ * the panel's bottom-right corner (just inside the border that opengl.c finds in the frame),
+ * the top-left one of the menu or of its "are you sure?" box (on the border's outer edge). In a match WA takes the mouse from WM_MOUSEMOVE (it
+ * calls SetCursorPos now and then to put it back in the middle): each step is one move, a
+ * frame or two apart. */
+#define PANEL_IN 2                         /* the panel's corner: pixels inside the border's outer edge */
 static int g_pq[16][2], g_pq_n, g_pq_i;    /* moves, then the press */
 static uint64_t g_pq_at;                   /* when the next step is due */
 #define PANEL_STEP_MS 40
 static void mouse_moved(void);
+static SDL_Scancode g_key_up;              /* a key to let go of at g_key_up_at */
+static uint64_t g_key_up_at;
+#define KEY_UP_MS 90                       /* WA reads keys once a frame */
 
-int user_weapon_panel(void) { return g_rel && touchpad_panel_open(); }
+int user_box_open(void) { return g_rel ? touchpad_box_open() : 0; }
+
+/* WA's "minimise" on Android (window.c): the window stays up, WA loses the focus as if it
+ * had gone to the taskbar and gets it back RESTORE_MS later as if restored from there (WA
+ * stops drawing until then). */
+static uint32_t g_restore_h;
+static uint64_t g_restore_at;
+#define RESTORE_MS 300
+
+void user_restore_later(uint32_t hwnd)
+{
+    g_restore_h = hwnd;
+    g_restore_at = SDL_GetTicks() + RESTORE_MS;
+    set_active(0);                                       /* gone, as a minimised window is */
+}
 
 /* A move WA sees whole: from the middle (where it puts the cursor back) to inside the
  * window, so a long one goes in steps. */
@@ -755,14 +774,34 @@ static void panel_move(int dx, int dy)
     }
 }
 
-static void panel_click(int32_t tx, int32_t ty)
+static void box_click(int32_t tx, int32_t ty)
 {
-    int r[4];
-    if (!touchpad_panel_rect(r)) return;
+    int r[4], kind = touchpad_box_rect(r);
+    if (!kind) return;
     g_pq_n = g_pq_i = 0;
-    panel_move(2 * g_sdl_w, 2 * g_sdl_h);  /* into the corner, from anywhere */
-    panel_move(tx - (r[2] - PANEL_IN), ty - (r[3] - PANEL_IN));   /* from there to the finger */
+    if (kind == TOUCH_BOX_PANEL) {
+        panel_move(2 * g_sdl_w, 2 * g_sdl_h);                        /* into the corner, from anywhere */
+        panel_move(tx - (r[2] - PANEL_IN), ty - (r[3] - PANEL_IN));   /* from there to the finger */
+    } else {
+        if (touchpad_box_sub(r) && ty <= r[1]) return;
+        panel_move(-(r[2] - r[0] + 8), -(r[3] - r[1] + 8));          /* the menu holds the cursor */
+        panel_move(tx - r[0], ty - r[1]);
+    }
     g_pq_at = SDL_GetTicks();
+}
+
+/* A tap beside the box: the panel closes on a right click, the menu on Esc. */
+static void box_close(void)
+{
+    if (touchpad_box_open() == TOUCH_BOX_PANEL) {
+        mouse_button(2, 1);
+        g_touch_up_b = 2;
+        g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
+        return;
+    }
+    user_key(SDL_SCANCODE_ESCAPE, 1);
+    g_key_up = SDL_SCANCODE_ESCAPE;
+    g_key_up_at = SDL_GetTicks() + KEY_UP_MS;
 }
 
 static void panel_step(void)
@@ -1013,7 +1052,7 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     }
     if (g_touch == T_NONE || f->fingerID != g_touch_finger) return;
     if (f->type == SDL_EVENT_FINGER_MOTION) {
-        if (user_weapon_panel()) {                            /* the panel: where it lifts counts */
+        if (user_box_open()) {                                /* a box: where it lifts counts */
             if (g_touch == T_PENDING && (SDL_fabsf(x - g_touch_x0) >= slop || SDL_fabsf(y - g_touch_y0) >= slop))
                 g_touch = T_LEFT;
             g_touch_x = x;
@@ -1031,16 +1070,11 @@ static void touch_event(const SDL_TouchFingerEvent *f)
         return;
     }
     /* Lifted (or cancelled). */
-    if (user_weapon_panel() && g_touch != T_RIGHT) {
-        int sx, sy;
-        if (touchpad_panel_hit(x, y, &sx, &sy)) {             /* on the large copy */
-            panel_click(sx, sy);
-        } else {                                              /* beside it: close the panel */
-            mouse_button(2, 1);
-            g_touch_up_b = 2;
-            g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
-        }
-        g_touch = T_NONE;
+    if (user_box_open() && g_touch != T_RIGHT) {
+        int sx, sy, hit = touchpad_box_hit(x, y, &sx, &sy);
+        if (hit == TOUCH_HIT_ON) box_click(sx, sy);                /* on the large copy */
+        else if (hit == TOUCH_HIT_NONE) box_close();                /* beside it */
+        g_touch = T_NONE;                                         /* (a dimmed line: nothing) */
         return;
     }
     if (g_touch == T_PENDING) {                               /* a tap */
@@ -1075,6 +1109,31 @@ static uint32_t touch_tick(void)
     if (g_pq_n) {
         if (now >= g_pq_at) panel_step();
         if (g_pq_n) next = (uint32_t)(g_pq_at > now ? g_pq_at - now : 0);
+    }
+    if (g_restore_h) {
+        if (now >= g_restore_at) {
+            uint32_t h = g_restore_h;
+            Wnd *w = wnd_get(h);
+            g_restore_h = 0;
+            if (w) {                                     /* what Windows sends on a restore */
+                send_message(h, WM_SYSCOMMAND, 0xF120u, 0);      /* SC_RESTORE */
+                if (wnd_get(h)) set_active(h);
+                if ((w = wnd_get(h)))                            /* SIZE_RESTORED */
+                    send_message(h, WM_SIZE, 0, (uint32_t)(w->w - w->bl - w->br) |
+                                                ((uint32_t)(w->h - w->bt - w->bb) << 16));
+            }
+        } else {
+            next = SDL_min(next, (uint32_t)(g_restore_at - now));
+        }
+    }
+    if (g_key_up) {
+        if (now >= g_key_up_at) {
+            SDL_Scancode k = g_key_up;
+            g_key_up = SDL_SCANCODE_UNKNOWN;
+            user_key(k, 0);
+        } else {
+            next = SDL_min(next, (uint32_t)(g_key_up_at - now));
+        }
     }
     if (g_touch_up_b >= 0) {
         if (now >= g_touch_up_at) {

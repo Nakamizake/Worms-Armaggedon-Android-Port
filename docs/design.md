@@ -407,9 +407,20 @@ SDLActivity Java classes.
   as tall as the screen allows (nearest filtering), over the dimmed game: ammo, greyed weapons
   and the weapon's name stay WA's. A tap on that copy pushes WA's cursor into the panel's
   bottom-right corner (2 px inside the border), moves it from there to the matching panel
-  pixel and clicks, one step every 40 ms (`message.c`, `panel_click`); a tap beside it closes
+  pixel and clicks, one step every 40 ms (`message.c`, `box_click`); a tap beside it closes
   the panel (right click). An earlier try guessed the panel's state from our own right clicks
   and its place from fixed offsets: on a phone in multiplayer both went wrong.
+- Match menu (Esc): the same for WA's menu, found by its grey border in the leftmost 32
+  columns (`gles_find_box`: the panel first, then the menu), drawn large in the middle with
+  room below for its yellow "are you sure?" box, which is found under the menu's middle column
+  and drawn too. WA's cursor stays inside the menu, or inside that box while it is up, so a
+  tap pushes it into the top-left corner of the one tapped (the border's outer edge) and
+  moves from there. While the box is up, taps on the menu do nothing; a tap beside sends Esc,
+  which closes the box, then the menu: what is drawn is always what WA has open. The first
+  line, "Minimise game", is dimmed and takes no taps: minimised, WA stops drawing until the
+  window comes back, and a phone has no taskbar. If a mouse minimises it anyway, `window.c`
+  keeps the window up, deactivates WA and 300 ms later sends what Windows sends on a restore
+  (SC_RESTORE, activation, WM_SIZE): WA comes back by itself.
 - App icon: `tools/exe_icon.py` takes WA.exe's own icon (48x48) at build time, scaled with
   sharp pixels for every density, plus an adaptive icon (Android 8+, what most launchers show:
   without it a phone's launcher kept the default robot) of that icon on a dark square, inside
