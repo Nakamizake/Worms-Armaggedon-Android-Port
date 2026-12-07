@@ -40,7 +40,14 @@ Android work. Everything Windows-side stays real.
 - Guest stacks live inside each host thread's real stack (fully committed), so the TEB stack
   limits hold for API code and SEH validation.
 - Intercepted: GetModuleHandle(NULL) -> 0x400000, GetModuleFileName(NULL) -> the real WA.exe path,
-  LoadLibrary of WormKit modules (wk*.dll) refused.
+  LoadLibrary of WormKit modules (wk*.dll) refused, LoadWormKitModules read as 0 and never written
+  back (WA saves all options on exit), the single-instance semaphore renamed so the original can
+  run beside the recomp.
+- The stub's manifest matches WA.exe's: no UAC `trustInfo`, so file virtualization stays on. WA
+  keeps its network settings (player name, `Location` = nation flag, addresses) in win.ini via
+  WriteProfileStringA; for WA.exe they live in `%LOCALAPPDATA%\VirtualStore\Windows\win.ini`.
+  A stub with `requestedExecutionLevel` read the real (empty) win.ini and showed a default flag.
+  Android needs its own place for these settings.
 
 ## Stage 2: Android (arm64)
 

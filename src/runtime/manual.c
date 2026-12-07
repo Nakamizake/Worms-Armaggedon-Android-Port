@@ -85,7 +85,9 @@ static int is_wormkit(const char *path)
 
 /* With the user's Options\LoadWormKitModules = 1 the game tries every wk*.dll
  * and shows a warning box for each refused one; read the option as 0 here
- * (the registry itself is not touched). */
+ * (hk_RegSetValueExA keeps the game from saving that 0 back). */
+static int g_trace_gpa; /* WA_TRACE_GPA=1: log what the game looks up */
+
 static LONG WINAPI hk_RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved,
                                        LPDWORD type, LPBYTE data, LPDWORD size)
 {
@@ -98,7 +100,25 @@ static LONG WINAPI hk_RegQueryValueExA(HKEY key, LPCSTR name, LPDWORD reserved,
         if (size) *size = 4;
         return ERROR_SUCCESS;
     }
-    return RegQueryValueExA(key, name, reserved, type, data, size);
+    {
+        LONG r = RegQueryValueExA(key, name, reserved, type, data, size);
+        if (g_trace_gpa && name && data && size && r == ERROR_SUCCESS)
+            wa_log("[REG] %s type %lu size %lu: %.*s / 0x%08lX\n", name, type ? *type : 0,
+                   *size, (int)*size, (const char *)data, *size >= 4 ? *(DWORD *)data : 0);
+        else if (g_trace_gpa && name)
+            wa_log("[REG] %s -> %ld\n", name, r);
+        return r;
+    }
+}
+
+/* The game writes all its options back when it closes; without this it stored
+ * the 0 read above in the user's registry and switched WormKit off for the
+ * original WA.exe too. */
+static LONG WINAPI hk_RegSetValueExA(HKEY key, LPCSTR name, DWORD reserved, DWORD type,
+                                     const BYTE *data, DWORD size)
+{
+    if (name && !_stricmp(name, "LoadWormKitModules")) return ERROR_SUCCESS;
+    return RegSetValueExA(key, name, reserved, type, data, size);
 }
 
 static HMODULE WINAPI hk_LoadLibraryA(LPCSTR name)
@@ -133,8 +153,15 @@ static int __cdecl hk_SteamAPI_RestartAppIfNecessary(uint32_t app_id)
     return 0;
 }
 
+
 static FARPROC WINAPI hk_GetProcAddress(HMODULE m, LPCSTR name)
 {
+    if (g_trace_gpa) {
+        char mod[MAX_PATH] = "?";
+        GetModuleFileNameA(m, mod, sizeof(mod));
+        if ((uintptr_t)name > 0xFFFF) wa_log("[GPA] %s!%s\n", strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, name);
+        else wa_log("[GPA] %s!#%u\n", strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned)(uintptr_t)name);
+    }
     if ((uintptr_t)name > 0xFFFF && !strcmp(name, "SteamAPI_RestartAppIfNecessary"))
         return (FARPROC)hk_SteamAPI_RestartAppIfNecessary;
     return GetProcAddress(m, name);
@@ -212,6 +239,7 @@ static const struct { const char *dll, *fn; void *hook; } g_hooks[] = {
     { "KERNEL32.dll", "GetProcAddress", (void *)hk_GetProcAddress },
     { "KERNEL32.dll", "CreateThread", (void *)hk_CreateThread },
     { "ADVAPI32.dll", "RegQueryValueExA", (void *)hk_RegQueryValueExA },
+    { "ADVAPI32.dll", "RegSetValueExA", (void *)hk_RegSetValueExA },
     { "KERNEL32.dll", "GetModuleHandleA", (void *)hk_GetModuleHandleA },
     { "KERNEL32.dll", "GetModuleHandleW", (void *)hk_GetModuleHandleW },
     { "KERNEL32.dll", "GetModuleFileNameA", (void *)hk_GetModuleFileNameA },
@@ -248,6 +276,7 @@ int wa_install_hooks(void)
      * from it when there is no steam_appid.txt. */
     SetEnvironmentVariableA("SteamAppId", WA_STEAM_APP_ID);
     SetEnvironmentVariableA("SteamGameId", WA_STEAM_APP_ID);
+    g_trace_gpa = getenv("WA_TRACE_GPA") && atoi(getenv("WA_TRACE_GPA"));
     g_test_focus = getenv("WA_TEST_FOCUS") && atoi(getenv("WA_TEST_FOCUS"));
     if (g_test_focus) wa_log("[HOOK] test mode: the game window always counts as foreground\n");
     for (i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {

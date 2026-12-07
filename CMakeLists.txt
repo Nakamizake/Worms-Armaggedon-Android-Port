@@ -29,10 +29,13 @@ target_link_options(wa_core PRIVATE /BASE:0x10000000)
 # The stub owns 0x400000..0xD90000 so nothing else can take WA.exe's range.
 # Fixed base, no CRT. Its main-thread stack is reserved large: the guest stack
 # (4 MB) and the host frames below it both live there (native_call.c commits it).
-add_executable(wa_recomp src/stub/stub.c)
+# Its manifest matches WA.exe's (see the file): no UAC trustInfo, so the
+# game's win.ini settings come from the same VirtualStore copy.
+add_executable(wa_recomp src/stub/stub.c src/stub/wa_recomp.manifest)
 target_compile_options(wa_recomp PRIVATE /GS- /O1)
 target_link_options(wa_recomp PRIVATE
     /BASE:0x400000 /FIXED /DYNAMICBASE:NO /NXCOMPAT /LARGEADDRESSAWARE
-    /ENTRY:stub_entry /NODEFAULTLIB /STACK:0x2000000 /SUBSYSTEM:CONSOLE)
+    /ENTRY:stub_entry /NODEFAULTLIB /STACK:0x2000000 /SUBSYSTEM:CONSOLE
+    /MANIFESTUAC:NO)
 target_link_libraries(wa_recomp PRIVATE kernel32)
 add_dependencies(wa_recomp wa_core)
