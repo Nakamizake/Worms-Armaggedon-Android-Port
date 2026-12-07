@@ -272,5 +272,18 @@ gets the map thumbnail, both mark ready and the host starts. Their replays give 
 - Test aids: `WA_TRACE_NET=1` logs socket calls and posted events. Two copies need their own
   `--data` folder (copy `registry.reg`, `win.ini` and `c/`) and another `PlayerName` in its
   win.ini. A joiner only sees rooms created while its list is open (as in stage 1).
-- Open: a LAN game against the original WA.exe; WormNET (not tried: it logs in on a public
-  server under the player's name).
+- Against the original WA.exe (user test, same PC): the port hosts, the original joins, and a
+  full 17-minute game (21 turns each, chat both ways) plays to the end. The two replays give
+  the same `/getlog` except the local-player marks and the arrival times of chat and of the
+  end-of-round acknowledgements (network timing, as between two originals). Fixes it needed:
+  `GetLocaleInfoA` (chat typing asks for the keyboard's ANSI code page); SDL relative mouse
+  mode while WA hides the cursor (WA re-centres it with `SetCursorPos` every frame, and
+  warping the real mouse lost to queued motion: a fast mouse stuck in a box); the map
+  editor's GDI (logical palettes, `LineTo`, `Ellipse`, `GetPixel`, `ExtFloodFill`, `SaveDC`)
+  on 1-bit DIB sections; the text clipboard (chat paste) on SDL's; `GetComputerNameA`.
+- The GL frame log notes gaps of 1 s or more (`[GL] no frame for N ms`). Gaps of 5-9 s were
+  seen on the room list while network messages kept flowing; probably the window inactive
+  (the user was in the original's window), not confirmed.
+- Still not modelled (stop with "not implemented" if reached): GDI text output, viewport and
+  mapping-mode calls, `CreateProcessA`, `WinHelpA`, `mouse_event`, `CompareStringA/W`.
+- Open: WormNET (not tried: it logs in on a public server under the player's name).
