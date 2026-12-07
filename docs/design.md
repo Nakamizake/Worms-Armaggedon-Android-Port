@@ -49,8 +49,102 @@ Android work. Everything Windows-side stays real.
   A stub with `requestedExecutionLevel` read the real (empty) win.ini and showed a default flag.
   Android needs its own place for these settings.
 
-## Stage 2: Android (arm64)
+## Stage 2: portable host (desktop first, then Android arm64)
 
-Same generated code. `g_xbox_mem_offset` = base of a 4 GB reservation; IAT slots get bridge
-addresses (0xFE000000 + 4*i) that dispatch to our own implementations of the Win32 surface WA uses
-(see docs/triage.md). LeadTools DLLs and anything else native must be replaced or lifted too.
+Same generated code, no real Windows underneath: our own implementation of the Win32 surface WA
+uses, on SDL3. It is built and debugged on the PC first (64-bit, MSYS2 clang64 + SDL3, both
+already installed), where it can be checked against the original WA.exe exactly like stage 1
+(replay logs, LAN). Android is then a cross-compile of the same code plus packaging. The stage 1
+host stays as the reference build.
+
+### Surface to cover (WA.exe 3.8.1)
+- Static imports: 455 (KERNEL32 179, USER32 160, GDI32 49, WSOCK32 26 by ordinal, ADVAPI32 17,
+  WINMM 12, LeadTools LTKRN10N 6 + LTFIL10N 4, DSOUND 1, WS2_32 1).
+- Delay-loaded: DDRAW, OPENGL32 (28), SHELL32, SHLWAPI, ole32, OLEAUT32, oledlg, comdlg32,
+  WINSPOOL, VERSION, WININET (7), OLEACC, steam_api (5).
+- Runtime: d3d9, dsound COM, wglGetProcAddress (GLSL entry points), GetProcAddress for a few
+  kernel32/user32 extras (Fls*, ActCtx, FlashWindowEx...).
+- Frontend: 45 dialog templates (MFC), only standard classes: Button 588, Static 303, Edit 98,
+  ListBox 39, ScrollBar 3. No ComboBox or RichEdit in templates. No CreateFont: the game's text
+  is its own bitmap fonts.
+- Rendering: the game draws everything in software into an 8-bit paletted buffer; the seven
+  renderers (DIRECTDRAW8/32, DIRECT3D_7, DIRECT3D_9_SOFTWARE/SHADER, OPENGL_SOFTWARE/SHADER) only
+  present it. OPENGL_SHADER uses ~35 GL calls (1D palette texture, 2D index texture, one GLSL
+  program, a GL_QUADS quad, glOrtho). We implement that subset on GLES 3 / GL 3.3 and force the
+  renderer in the emulated registry.
+
+### Layout
+- `src/w32/`: one file per DLL (kernel32, user32, gdi32, advapi32, winmm, dsound, opengl32,
+  wsock32, wininet, shell32, ...). Each export is `void w32_<name>(void)` reading its stdcall args
+  from the guest stack. A generated table maps (dll, name or ordinal) to the handler and to a
+  bridge VA 0xFE000000 + 4*i; the loader fills WA's IAT with bridge VAs, `recomp_lookup_kernel`
+  dispatches them. Unimplemented imports get a stub that logs the name and stops, so the needed
+  surface is found by running, not guessed. GetProcAddress / LoadLibrary return the same bridges.
+  COM objects (IDirectSound, IDirectSoundBuffer) live in guest memory with vtables of bridges.
+- `src/host/`: the only code that knows the platform: SDL3 window + GL context, input (mouse,
+  keyboard, text input, touch, gamepad), audio stream, sockets (BSD; Winsock on the desktop
+  build), file system, threads.
+- `src/runtime/`: shared pieces (cpu_state, AI coroutine, guest call helpers) made portable; the
+  stage 1 parts (VEH, native_invoke, stub) stay Windows-only.
+
+### Memory and execution
+- 4 GB guest space reserved at startup; `g_xbox_mem_offset` = its base. WA.exe mapped at
+  0x400000 by our PE loader; resources read from the guest image.
+- Guest heaps (HeapAlloc, VirtualAlloc, Global/LocalAlloc), guest thread stacks and per-thread
+  TIBs (`g_fs_base`) are carved from guest space by our allocator.
+- Guest threads are host threads (registers are already thread-local). Callbacks (window procs,
+  dialog procs, timer and thread entry points) are plain calls into lifted code through a
+  `guest_call(va, args...)` helper that pushes the args and a return address on the guest stack.
+- AI coroutine: no fibers outside Windows. A dedicated host thread per coroutine with a strict
+  handoff (only one side runs at a time; the guest registers and the fs base move with the
+  switch). Swap in a small context-switch library later if the handoff costs show up.
+
+### USER32 / GDI
+- One SDL window is WA's top-level window; everything else is our own window tree: classes,
+  window objects (rect, style, parent, visibility, props, window longs), per-thread message queue,
+  timers, Send/Post/Peek/GetMessage, focus and capture, hit testing, dialog manager (templates
+  from WA's resources, dialog units), standard control procs (Button, Static, Edit, ListBox,
+  ScrollBar) with their messages; painting only as far as WA relies on it (it subclasses and
+  draws its own controls).
+- Input state for GetKeyState / GetAsyncKeyState / GetCursorPos comes from SDL events, which also
+  become WM_ mouse and key messages for the focused window.
+- GDI: DCs over DIB sections and memory bitmaps, BitBlt / StretchBlt, palettes, rectangles; text
+  only for message boxes, with a bundled font.
+
+### Files, registry, settings
+- Paths: `X:\...\Worms Armageddon\...` maps to a game root; lookups are case-insensitive (WA's
+  data mixes case, Android file systems do not). On the desktop the root is the user's Steam
+  install read-only plus an overlay folder for every write (no writes into the real install).
+- Registry and win.ini profile strings: a text store in the app's data folder, seeded from an
+  export of the user's PC settings (registry key + VirtualStore win.ini NetSettings). The real
+  Windows registry is never touched.
+
+### Sound, timers, network
+- DirectSound: buffers in guest memory, Lock/Unlock/Play/GetCurrentPosition/volume/pan/frequency;
+  our mixer feeds one SDL audio stream. WINMM multimedia timers run on a host thread.
+- WSOCK32 / WS2_32: host sockets, guest-memory hostent/fd_set translation, WSAAsyncSelect
+  through a poller thread that posts the window messages. WinInet: a small HTTP client for
+  WormNET lists. steam_api: absent (SteamAPI_Init fails), check WA runs without it.
+- LeadTools (image loading, 10 ordinals): find what calls them; reimplement with stb_image or
+  lift the DLLs into guest space.
+
+### Determinism on arm64 (cross-play with PC)
+- Generated code compiled with `-ffp-contract=off`, no fast-math; x87 stays modelled as double, as
+  in stage 1 (whose replay logs match the original).
+- Float to int already follows x86 on any host: `recomp_fist` (guest RC bits, integer-indefinite
+  on overflow) and `recomp_sse_d2i` / `MMX_CVT_F2I` (non-x86 branch returns 0x80000000 where arm64
+  would saturate). Still to check: any other C behaviour that differs by target (shift counts,
+  division edge cases). Gate: replay logs identical on arm64 too.
+- Guest C++ exceptions (RaiseException through the guest SEH chain) are not handled in stage 1
+  either; log them first, implement dispatch if WA really throws.
+
+### Phases
+1. Inventory on the stage 1 build: log every import and COM method actually called (boot, menus,
+   offline match, LAN game) and settle the renderer value and LeadTools use.
+2. Portable skeleton (desktop x64): guest memory, PE loader, import bridges, kernel32 core, settings
+   store; reach WinMain and the first CreateWindowEx.
+3. USER32 + renderer + input: title screen and menus.
+4. DirectSound + timers: offline match; replay logs identical to the original.
+5. Sockets + WinInet: LAN game against the original WA.exe on the PC; WormNET.
+6. Android: NDK build, APK (game data installed into app storage on first run), run on the phone.
+7. Controls: touch overlay, gamepad, soft keyboard.
