@@ -199,6 +199,7 @@ void user_client_size(int *w, int *h);                       /* guest client siz
 int user_cursor_hidden(void);
 void user_key(SDL_Scancode sc, int down);                    /* touchpad.c's buttons */
 void user_mouse_button(int b, int down);                     /* 0 left, 1 middle, 2 right */
+int user_weapon_panel(void);                                 /* a match's weapon panel is open */
 int gl_use_gles(void);                 /* opengl.c: GL calls translated to OpenGL ES 2.0 */
 
 #endif

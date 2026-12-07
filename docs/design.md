@@ -389,7 +389,22 @@ SDLActivity Java classes.
   a match after picking Direct3D still drew with OpenGL.
 - Touch (`message.c`, `touch_event`): a tap is a left click, a finger held still for 450 ms is
   the right button until it lifts (weapon menu in a match, map editor), a finger moved first is
-  a left drag. In a match (relative mouse) the finger's motion moves WA's cursor; WA's weapon
-  panel then still clicks where its own cursor is, not under the finger: next step.
+  a left drag. In a match (relative mouse) a drag moves the map with the finger.
+- Match buttons (`touchpad.c`, drawn by `opengl.c` over the frame in the GLES present pass):
+  d-pad (walk, aim), fire (held: power), jump, high jump, weapons (right button), match menu
+  (Esc) and next worm (Tab), several fingers at once. A button stays down at least 90 ms: WA
+  reads keys once a frame, and a quick tap would come and go unseen. They show while WA hides
+  its cursor outside the 640x480 frontend.
+- Weapon panel: in a match WA takes the mouse from WM_MOUSEMOVE and puts it back in the middle
+  with SetCursorPos; its panel cursor adds up the moves and stops at the panel's edges. So a
+  tap first pushes that cursor into the panel's bottom-right corner (fixed: the panel hangs from
+  the frame's bottom-right), then moves it from there to the target and clicks, one step every
+  40 ms (`message.c`, `panel_click`). While the panel is open (a right click in a match opened
+  it, as far as we know) the buttons step aside and `touchpad.c` draws WA's own panel again,
+  cut in two halves side by side, as large as the screen allows (nearest filtering), over the
+  dimmed game: ammo, greyed weapons and the weapon's name stay WA's. A tap on that copy is a
+  click on the matching panel pixel; a tap beside it closes the panel (right click).
+- App icon: `tools/exe_icon.py` takes WA.exe's own icon (48x48, scaled x4 with sharp pixels)
+  at build time; `apk.sh` links it as the launcher icon. It stays in local/.
 - The bundled game leaves out its owner's play data: teams (the save), replays, logs, saved
   maps, last maps and thumbnails, WormKit modules. WA starts fine without them.

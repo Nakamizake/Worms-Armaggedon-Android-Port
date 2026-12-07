@@ -721,6 +721,60 @@ static void sdl_to_screen(float fx, float fy, int32_t *sx, int32_t *sy)
 static int g_rel;
 static float g_rel_fx, g_rel_fy;
 int user_cursor_hidden(void);
+static void mouse_button(int b, int down);
+static int g_touch_up_b = -1;
+static uint64_t g_touch_up_at;
+#define TOUCH_UP_MS    60                  /* a tap's release: WA also polls GetKeyState */
+
+/* The weapon panel in a match, for touch. WA's cursor there is its own: it adds up our
+ * relative moves and stops at the panel's edges, so where it is we cannot know. A tap in
+ * the panel pushes it into the panel's bottom-right corner (a fixed point: the panel
+ * hangs from the screen's bottom-right corner), moves it from there to the finger and
+ * clicks. In a match WA takes the mouse from WM_MOUSEMOVE (it calls SetCursorPos now and
+ * then to put it back in the middle): each step is one move, a frame or two apart. */
+#define PANEL_BR_X 14                      /* the corner, guest pixels from the right edge */
+#define PANEL_BR_Y 25                      /* and from the bottom */
+static int g_panel;                        /* a right click opened it, as far as we know */
+static int g_pq[4][2], g_pq_n, g_pq_i;     /* moves, then the press */
+static uint64_t g_pq_at;                   /* when the next step is due */
+#define PANEL_STEP_MS 40
+static void mouse_moved(void);
+
+int user_weapon_panel(void) { return g_rel && g_panel; }
+
+static void panel_click(int32_t tx, int32_t ty)
+{
+    int bx = getenv("WA_PANEL_BR_X") ? atoi(getenv("WA_PANEL_BR_X")) : PANEL_BR_X;
+    int by = getenv("WA_PANEL_BR_Y") ? atoi(getenv("WA_PANEL_BR_Y")) : PANEL_BR_Y;
+    g_pq[0][0] = g_pq[1][0] = 4 * g_sdl_w; /* into the corner (twice: a move stays in the window) */
+    g_pq[0][1] = g_pq[1][1] = 4 * g_sdl_h;
+    g_pq[2][0] = tx - (g_sdl_w - 1 - bx);  /* from there to the finger */
+    g_pq[2][1] = ty - (g_sdl_h - 1 - by);
+    g_pq_n = 3;
+    g_pq_i = 0;
+    g_pq_at = SDL_GetTicks();
+    g_panel = 0;                           /* a pick (or a click beside it) closes it */
+}
+
+static void panel_step(void)
+{
+    g_pq_at = SDL_GetTicks() + PANEL_STEP_MS;
+    if (g_pq_i < g_pq_n) {
+        Wnd *w = wnd_get(g_sdl_hwnd);
+        int ox = 0, oy = 0;
+        if (w) wnd_client_origin(w, &ox, &oy);
+        g_mouse_x = SDL_clamp(g_mouse_x + g_pq[g_pq_i][0], ox, ox + g_sdl_w - 1);
+        g_mouse_y = SDL_clamp(g_mouse_y + g_pq[g_pq_i][1], oy, oy + g_sdl_h - 1);
+        if (getenv("WA_TRACE_CURSOR")) port_log("[CUR] panel step %d -> %d,%d\n", g_pq_i, g_mouse_x, g_mouse_y);
+        g_pq_i++;
+        mouse_moved();
+    } else {                               /* WA has taken the last move: press */
+        g_pq_n = g_pq_i = 0;
+        mouse_button(0, 1);
+        g_touch_up_b = 0;
+        g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
+    }
+}
 
 static void warp_real_mouse(int32_t sx, int32_t sy)
 {
@@ -741,6 +795,7 @@ void mouse_mode_update(void)
     if (want == g_rel) return;
     g_rel = want;
     g_rel_fx = g_rel_fy = 0;
+    g_panel = g_pq_n = g_pq_i = 0;
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "1");    /* the desktop's speed and acceleration */
     SDL_SetWindowRelativeMouseMode(g_sdl_win, want);
     if (!want) warp_real_mouse(g_mouse_x, g_mouse_y);
@@ -810,6 +865,7 @@ static void mouse_button(int b, int down)
     Wnd *t;
     int cx, cy;
     key_set(vks[b], down);
+    if (b == 2 && down && g_rel) g_panel = !g_panel;            /* opens or closes the weapon panel */
     target = g_capture ? g_capture : wnd_from_point(g_mouse_x, g_mouse_y);
     t = wnd_get(target);
     if (!t) return;
@@ -913,12 +969,11 @@ static int g_quit_posted;
  * moves the game's cursor by as much as it moves on the screen.
  */
 #define TOUCH_HOLD_MS  450
-#define TOUCH_UP_MS    60                  /* a tap's release: WA also polls GetKeyState */
 enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT };
-static int g_touch, g_touch_up_b = -1;
+static int g_touch;
 static SDL_FingerID g_touch_finger;
 static float g_touch_x0, g_touch_y0, g_touch_x, g_touch_y;
-static uint64_t g_touch_t0, g_touch_up_at;
+static uint64_t g_touch_t0;
 
 static void touch_point(float x, float y)
 {
@@ -950,6 +1005,13 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     }
     if (g_touch == T_NONE || f->fingerID != g_touch_finger) return;
     if (f->type == SDL_EVENT_FINGER_MOTION) {
+        if (g_rel && g_panel) {                               /* the panel: where it lifts counts */
+            if (g_touch == T_PENDING && (SDL_fabsf(x - g_touch_x0) >= slop || SDL_fabsf(y - g_touch_y0) >= slop))
+                g_touch = T_LEFT;
+            g_touch_x = x;
+            g_touch_y = y;
+            return;
+        }
         if (g_touch == T_PENDING) {
             if (SDL_fabsf(x - g_touch_x0) < slop && SDL_fabsf(y - g_touch_y0) < slop) return;
             g_touch = T_LEFT;                                 /* a drag: press where it landed */
@@ -961,6 +1023,18 @@ static void touch_event(const SDL_TouchFingerEvent *f)
         return;
     }
     /* Lifted (or cancelled). */
+    if (g_rel && g_panel && g_touch != T_RIGHT) {
+        int sx, sy;
+        if (touchpad_panel_hit(x, y, &sx, &sy)) {             /* on the large copy */
+            panel_click(sx, sy);
+        } else {                                              /* beside it: close the panel */
+            mouse_button(2, 1);
+            g_touch_up_b = 2;
+            g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
+        }
+        g_touch = T_NONE;
+        return;
+    }
     if (g_touch == T_PENDING) {                               /* a tap */
         mouse_button(0, 1);
         g_touch_up_b = 0;
@@ -990,6 +1064,10 @@ static uint32_t touch_tick(void)
 {
     uint64_t now = SDL_GetTicks();
     uint32_t next = 0xFFFFFFFFu;
+    if (g_pq_n) {
+        if (now >= g_pq_at) panel_step();
+        if (g_pq_n) next = (uint32_t)(g_pq_at > now ? g_pq_at - now : 0);
+    }
     if (g_touch_up_b >= 0) {
         if (now >= g_touch_up_at) {
             int b = g_touch_up_b;

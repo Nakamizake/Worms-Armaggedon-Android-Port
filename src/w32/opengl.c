@@ -1195,14 +1195,43 @@ static void test_shot(SDL_Window *win)
 
 /* The touch buttons over the frame (window units, top-down), on unit 0, with
  * the fallback program bound. */
+static void pad_quad(GVert *q, const TouchQuad *t, int ww, int wh)
+{
+    float x0 = t->x / (float)ww * 2.0f - 1.0f, x1 = (t->x + t->w) / (float)ww * 2.0f - 1.0f;
+    float yt = 1.0f - t->y / (float)wh * 2.0f, yb = 1.0f - (t->y + t->h) / (float)wh * 2.0f;
+    q[0].x = x0; q[0].y = yb; q[0].s = t->u0; q[0].t = t->v1;
+    q[1].x = x1; q[1].y = yb; q[1].s = t->u1; q[1].t = t->v1;
+    q[2].x = x0; q[2].y = yt; q[2].s = t->u0; q[2].t = t->v0;
+    q[3].x = x1; q[3].y = yt; q[3].s = t->u1; q[3].t = t->v0;
+    p_glUniform1f(g_fallback_alpha, t->alpha);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
 static void gles_draw_pad(int ww, int wh)
 {
-    TouchQuad tq[16];
+    TouchQuad tq[16], pq[2];
     GVert q[4];
-    int i, n;
+    int i, n, np;
     touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
     n = touchpad_quads(tq, 16);
-    if (n <= 0 || ww <= 0 || wh <= 0) return;
+    np = touchpad_panel_quads(pq);
+    if ((n <= 0 && np <= 0) || ww <= 0 || wh <= 0) return;
+    p_glEnable(GL_BLEND);
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
+    p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
+    if (np > 0) {
+        /* The weapon panel, large: the game dimmed behind it, its pixels kept sharp. */
+        TouchQuad dim = { 0, 0, (float)ww, (float)wh, 0, 0, 1, 1, 0.6f };
+        p_glUniform1f(g_fallback_tex_on, 0.0f);
+        p_glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+        pad_quad(q, &dim, ww, wh);
+        p_glUniform1f(g_fallback_tex_on, 1.0f);
+        p_glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        for (i = 0; i < np; i++) pad_quad(q, &pq[i], ww, wh);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    if (n <= 0) goto done;
     if (!g_pad_tex) {
         int aw, ah;
         const uint8_t *px = touchpad_atlas(&aw, &ah);
@@ -1216,20 +1245,9 @@ static void gles_draw_pad(int ww, int wh)
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     p_glBindTexture(GL_TEXTURE_2D, g_pad_tex);
-    p_glEnable(GL_BLEND);
     p_glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);    /* premultiplied */
-    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
-    p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
-    for (i = 0; i < n; i++) {
-        float x0 = tq[i].x / (float)ww * 2.0f - 1.0f, x1 = (tq[i].x + tq[i].w) / (float)ww * 2.0f - 1.0f;
-        float yt = 1.0f - tq[i].y / (float)wh * 2.0f, yb = 1.0f - (tq[i].y + tq[i].h) / (float)wh * 2.0f;
-        q[0].x = x0; q[0].y = yb; q[0].s = tq[i].u0; q[0].t = tq[i].v1;
-        q[1].x = x1; q[1].y = yb; q[1].s = tq[i].u1; q[1].t = tq[i].v1;
-        q[2].x = x0; q[2].y = yt; q[2].s = tq[i].u0; q[2].t = tq[i].v0;
-        q[3].x = x1; q[3].y = yt; q[3].s = tq[i].u1; q[3].t = tq[i].v0;
-        p_glUniform1f(g_fallback_alpha, tq[i].alpha);
-        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    }
+    for (i = 0; i < n; i++) pad_quad(q, &tq[i], ww, wh);
+done:
     p_glUniform1f(g_fallback_alpha, 1.0f);
     if (!g_blend_on) p_glDisable(GL_BLEND);
     p_glBindTexture(GL_TEXTURE_2D, g_fbo_tex);        /* g_real[0] */

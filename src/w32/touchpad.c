@@ -67,6 +67,67 @@ static Button g_btn[] = {
 
 static float g_ww, g_wh;                      /* the window, in SDL window units */
 static int g_shown;
+static int g_panel;                           /* the weapon panel is up: the buttons step aside */
+static int g_gw, g_gh;                        /* WA's frame, guest pixels */
+
+static int visible(const Button *b) { (void)b; return !g_panel; }
+
+/* The weapon panel, enlarged. WA draws it small at the frame's bottom-right corner (a
+ * fixed size in frame pixels: 13 rows, Util and F1..F12, of 29 pixels, and the weapon's
+ * name under them). On a phone it is drawn again over the middle of the screen, cut
+ * in two halves side by side (Util..F6, F7..F12 and the name), as large as fits; a tap
+ * on it is a click on the panel itself (message.c moves WA's cursor there). */
+#define PANEL_L 188                           /* its left edge, frame pixels from the right */
+#define PANEL_R 11                             /* its right edge */
+static const int k_part[2][2] = { { 392, 189 }, { 189, 23 } };   /* top, bottom: from the frame's bottom */
+#define PANEL_GAP 10                          /* between the halves, frame pixels */
+
+static float panel_scale(float *x0, float *y0)
+{
+    float pw = (float)(PANEL_L - PANEL_R), ph = (float)(k_part[0][0] - k_part[0][1]);
+    float sc = SDL_min(g_wh * 0.92f / ph, g_ww * 0.96f / (2 * pw + PANEL_GAP));
+    *x0 = (g_ww - (2 * pw + PANEL_GAP) * sc) * 0.5f;
+    *y0 = (g_wh - ph * sc) * 0.5f;
+    return sc;
+}
+
+int touchpad_panel_quads(TouchQuad *q)
+{
+    float x0, y0, sc;
+    int i;
+    if (!g_panel || g_gw <= PANEL_L || g_gh <= k_part[0][0]) return 0;
+    sc = panel_scale(&x0, &y0);
+    for (i = 0; i < 2; i++) {
+        float gx = (float)(g_gw - PANEL_L), gy0 = (float)(g_gh - k_part[i][0]), gy1 = (float)(g_gh - k_part[i][1]);
+        q[i].x = x0 + (float)i * (PANEL_L - PANEL_R + PANEL_GAP) * sc;
+        q[i].y = y0;
+        q[i].w = (PANEL_L - PANEL_R) * sc;
+        q[i].h = (gy1 - gy0) * sc;
+        q[i].u0 = gx / (float)g_gw;                  /* WA's frame: bottom-up texture */
+        q[i].u1 = (float)(g_gw - PANEL_R) / (float)g_gw;
+        q[i].v0 = 1.0f - gy0 / (float)g_gh;
+        q[i].v1 = 1.0f - gy1 / (float)g_gh;
+        q[i].alpha = 1.0f;
+    }
+    return 2;
+}
+
+int touchpad_panel_hit(float x, float y, int *gx, int *gy)
+{
+    float x0, y0, sc;
+    int i;
+    if (g_gw <= PANEL_L || g_gh <= k_part[0][0]) return 0;
+    sc = panel_scale(&x0, &y0);
+    for (i = 0; i < 2; i++) {
+        float qx = x0 + (float)i * (PANEL_L - PANEL_R + PANEL_GAP) * sc;
+        float qh = (float)(k_part[i][0] - k_part[i][1]) * sc;
+        if (x < qx || x >= qx + (PANEL_L - PANEL_R) * sc || y < y0 || y >= y0 + qh) continue;
+        *gx = g_gw - PANEL_L + (int)((x - qx) / sc);
+        *gy = g_gh - k_part[i][0] + (int)((y - y0) / sc);
+        return 1;
+    }
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* Glyphs                                                              */
@@ -196,7 +257,7 @@ static int hit(float x, float y, int dpad_only)
     float bestd = 0;
     for (i = 0; i < N_BTN; i++) {
         float cx, cy, r, d;
-        if (dpad_only && !g_btn[i].dpad) continue;
+        if ((dpad_only && !g_btn[i].dpad) || !visible(&g_btn[i])) continue;
         centre(&g_btn[i], &cx, &cy, &r);
         d = sqrtf((x - cx) * (x - cx) + (y - cy) * (y - cy));
         if (d < r * 1.25f && (best < 0 || d < bestd)) { best = i; bestd = d; }
@@ -211,8 +272,11 @@ int touchpad_update(float ww, float wh)
     shown = user_cursor_hidden() && !(cw == 640 && ch == 480) && cw > 1;
     g_ww = ww;
     g_wh = wh;
+    g_gw = cw;
+    g_gh = ch;
     if (!shown && g_shown) touchpad_release_all();
     g_shown = shown;
+    g_panel = shown && user_weapon_panel();
     for (int i = 0; i < N_BTN; i++)
         if (g_btn[i].lifted && SDL_GetTicks() - g_btn[i].t_down >= MIN_HOLD_MS) press(&g_btn[i], 0);
     return shown;
@@ -257,6 +321,7 @@ int touchpad_quads(TouchQuad *q, int max)
     for (i = 0; i < N_BTN && n < max; i++) {
         float cx, cy, r;
         int g = g_btn[i].glyph;
+        if (!visible(&g_btn[i])) continue;
         centre(&g_btn[i], &cx, &cy, &r);
         q[n].x = cx - r;
         q[n].y = cy - r;
