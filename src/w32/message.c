@@ -619,9 +619,15 @@ SDL_Window *user_bind_sdl(uint32_t hwnd)
     w32_video_init();
     client_size(w, &cw, &ch);
     if (!(w->style & WS_CAPTION)) flags |= SDL_WINDOW_BORDERLESS;
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    if (gl_use_gles()) {                                    /* opengl.c translates to ES 2.0 */
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    } else {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    }
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     g_sdl_win = SDL_CreateWindow(w->text[0] ? w->text : "Worms Armageddon", cw, ch, flags);
     if (!g_sdl_win) port_fatal("[USER] SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -630,7 +636,9 @@ SDL_Window *user_bind_sdl(uint32_t hwnd)
     g_sdl_w = cw;
     g_sdl_h = ch;
     if (!g_wake_event) g_wake_event = SDL_RegisterEvents(1);
-    SDL_StartTextInput(g_sdl_win);
+#ifndef __ANDROID__
+    SDL_StartTextInput(g_sdl_win);      /* on Android this opens the on-screen keyboard: phase 7 */
+#endif
     port_log("[USER] SDL window for %08X \"%s\": %dx%d\n", hwnd, w->text, cw, ch);
     return g_sdl_win;
 }
@@ -657,17 +665,43 @@ void user_sdl_sync(Wnd *w)
     SDL_SetWindowTitle(g_sdl_win, w->text[0] ? w->text : "Worms Armageddon");
 }
 
-/* SDL window point -> guest screen coordinates. */
+/* Where the guest's client area shows in the SDL window, in window coordinates:
+ * all of it on the desktop, where the window is the guest's size; on a phone,
+ * whose window is the screen, scaled to fit and centred (opengl.c draws it so). */
+void user_view_rect(float *x, float *y, float *w, float *h)
+{
+    int ww = 1, wh = 1;
+    float sc;
+    if (g_sdl_win) SDL_GetWindowSize(g_sdl_win, &ww, &wh);
+    if (ww < 1) ww = 1;
+    if (wh < 1) wh = 1;
+    if (g_sdl_w < 1 || g_sdl_h < 1) { *x = *y = 0; *w = (float)ww; *h = (float)wh; return; }
+    sc = SDL_min((float)ww / (float)g_sdl_w, (float)wh / (float)g_sdl_h);
+    *w = (float)g_sdl_w * sc;
+    *h = (float)g_sdl_h * sc;
+    *x = ((float)ww - *w) * 0.5f;
+    *y = ((float)wh - *h) * 0.5f;
+}
+
+void user_client_size(int *w, int *h)
+{
+    *w = g_sdl_w;
+    *h = g_sdl_h;
+}
+
+/* SDL window point -> guest screen coordinates (a point on the bars goes to the edge). */
 static void sdl_to_screen(float fx, float fy, int32_t *sx, int32_t *sy)
 {
     Wnd *w = wnd_get(g_sdl_hwnd);
-    int ox = 0, oy = 0, pw = g_sdl_w, ph = g_sdl_h, ww = 1, wh = 1;
+    int ox = 0, oy = 0;
+    float vx, vy, vw, vh;
+    int32_t x, y;
     if (w) wnd_client_origin(w, &ox, &oy);
-    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
-    if (ww < 1) ww = 1;
-    if (wh < 1) wh = 1;
-    *sx = ox + (int32_t)(fx * (float)pw / (float)ww);
-    *sy = oy + (int32_t)(fy * (float)ph / (float)wh);
+    user_view_rect(&vx, &vy, &vw, &vh);
+    x = (int32_t)((fx - vx) * (float)g_sdl_w / vw);
+    y = (int32_t)((fy - vy) * (float)g_sdl_h / vh);
+    *sx = ox + SDL_clamp(x, 0, SDL_max(g_sdl_w - 1, 0));
+    *sy = oy + SDL_clamp(y, 0, SDL_max(g_sdl_h - 1, 0));
 }
 
 /* Relative mouse: in a match WA hides the cursor, reads GetCursorPos every frame and puts
@@ -682,12 +716,13 @@ int user_cursor_hidden(void);
 static void warp_real_mouse(int32_t sx, int32_t sy)
 {
     Wnd *w = wnd_get(g_sdl_hwnd);
-    int ox, oy, ww, wh;
+    int ox, oy;
+    float vx, vy, vw, vh;
     if (!w || !g_sdl_win || !(SDL_GetWindowFlags(g_sdl_win) & SDL_WINDOW_INPUT_FOCUS)) return;
     wnd_client_origin(w, &ox, &oy);
-    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
-    SDL_WarpMouseInWindow(g_sdl_win, (float)(sx - ox) * (float)ww / (float)g_sdl_w,
-                          (float)(sy - oy) * (float)wh / (float)g_sdl_h);
+    user_view_rect(&vx, &vy, &vw, &vh);
+    SDL_WarpMouseInWindow(g_sdl_win, vx + (float)(sx - ox) * vw / (float)g_sdl_w,
+                          vy + (float)(sy - oy) * vh / (float)g_sdl_h);
 }
 
 void mouse_mode_update(void)
@@ -706,11 +741,12 @@ void mouse_mode_update(void)
 static void relative_motion(float dx, float dy)
 {
     Wnd *w = wnd_get(g_sdl_hwnd);
-    int ox = 0, oy = 0, ww = 1, wh = 1, ix, iy;
+    int ox = 0, oy = 0, ix, iy;
+    float vx, vy, vw, vh;
     if (w) wnd_client_origin(w, &ox, &oy);
-    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
-    g_rel_fx += dx * (float)g_sdl_w / (float)(ww > 0 ? ww : 1);
-    g_rel_fy += dy * (float)g_sdl_h / (float)(wh > 0 ? wh : 1);
+    user_view_rect(&vx, &vy, &vw, &vh);
+    g_rel_fx += dx * (float)g_sdl_w / vw;
+    g_rel_fy += dy * (float)g_sdl_h / vh;
     ix = (int)g_rel_fx;
     iy = (int)g_rel_fy;
     g_rel_fx -= (float)ix;

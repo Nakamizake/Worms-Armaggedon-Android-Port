@@ -300,3 +300,67 @@ gets the map thumbnail, both mark ready and the host starts. Their replays give 
   With that the user joined a stranger's 7-player WormNET game (host and players on the
   original game, colour map) and played until their own turn: three turns of others replayed
   on the port without an error, the port's log has no warning. Phase 5 done.
+
+### Phase 6 plan (2026-12-07)
+Toolchain: nothing to install. Another project on this PC keeps a private one (NDK
+28.2.13676358, platforms 34-36, build-tools 36.0.0, CMake 3.22.1, JDK 17, adb, emulator with an
+android-34 x86_64 image). `tools/android_env.sh` points at such a folder (`WA_ANDROID_TOOLS`, or
+the path in the git-ignored `local/android_tools_path.txt`) for one shell only; it is read,
+never changed. SDL3: `SDL3-devel-3.4.20-android.zip` (the PC's version, 16.7 MB from
+the libsdl-org release, into `local/`, not in git): prebuilt `libSDL3.so` per ABI and the
+SDLActivity Java classes.
+1. Host fixes for Linux/Android: guest space with mmap (`src/host/host_mem.c`), game files
+   found case-insensitively (Android storage is case-sensitive, WA asks for "DATA\Gfx" and
+   "data\gfx"), the game thread on a pthread with a 64 MB stack (the PC links that size in),
+   BSD sockets (`net.c` already has the branch), log and data paths under app storage.
+2. Native build: the same CMake with the NDK toolchain, `libmain.so` for arm64-v8a (phones)
+   and x86_64 (emulator smoke test); the 69 MB of generated C are the slow part.
+3. APK without Gradle: build-tools' aapt2 (manifest, icon), javac + d8 (SDL's Java glue and a
+   small `WaActivity`), the .so files, zipalign, apksigner with a local debug key. Script
+   `tools/apk.sh`; output in `local/apk/`.
+4. Game data: pushed with adb into the app's storage (`Android/data/<package>/files/game`)
+   from the user's own install; never inside the APK in this phase, never in git.
+5. Emulator: boot to the menus. Phone (USB debugging): menus, offline match, sound.
+6. Gate: `/getlog` of the 8 stage-1 replays on the phone (arm64) byte-identical to the PC's,
+   then a LAN game phone vs PC (original WA.exe). Controls stay mouse/keyboard emulation until
+   phase 7 (touch = mouse clicks for now).
+
+### Phase 6 progress (2026-12-07)
+- SDL3 for Android: the zip's .aar is laid out as the "SDK" its `SDL3Config.cmake` wants by
+  `tools/sdl3_android_sdk.sh` (copies only; the .aar's own `__main__.py` is not run), into
+  `local/sdl3-android/sdk`. `tools/android_env.sh` keeps adb keys, caches and our emulator
+  (`local/android-user/avd/wa_a14`, made from the shared android-34 x86_64 image) inside
+  `local/`: nothing is written into the borrowed toolchain folder.
+- `tools/android_build.sh <abi>`: `libmain.so` (host + all lifted code, 72 MB for arm64)
+  with the NDK. API level 29 (Android 10): the guest registers are thread-locals, and below 29
+  the NDK emulates TLS with a call per access; 29 has ELF TLS.
+- Host changes: `-fsigned-char` with the other safe flags (ARM's `char` is unsigned, x86's is
+  signed); the AI coroutine's jump back uses `setjmp`/`longjmp` off x86 (the builtin pair is
+  x86 only); off Windows the game runs on a 64 MB SDL thread; on Android the game folder is
+  `<files>/game`, ours `<files>/data`, `<files>/env.txt` sets test switches, the log also
+  goes to logcat (tag WA). Case-insensitive file lookup was already in `files.c`.
+- Renderer: `opengl.c` has a GLES mode (Android always, the PC with `WA_GLES=1`): immediate
+  mode to vertex arrays, matrices kept on our side and applied by our vertex shader linked into
+  WA's program (WA brings only a fragment shader), WA's shader rewritten to GLSL ES 1.00 (1D
+  sampler as a one-row 2D texture), per-unit 1D/2D binding shadows (WA uploads its palette and
+  frame on one unit; ES has one binding per unit), BGRA/RED/sized formats converted, and
+  alpha forced to 1 for textures made without alpha (the palette is `GL_RGB8` fed BGRA: ES
+  kept WA's zero alpha). Checked on the PC: the main menu identical to desktop GL.
+- `tools/apk.sh [abi...]`: aapt2 link, d8 of SDL's classes jar, libs zipped in, zipalign,
+  apksigner with `local/apk/debug.keystore`. No Java of ours: the manifest names SDL's own
+  `SDLActivity`, which loads `libSDL3.so` and `libmain.so`.
+- `tools/android_run.sh`: installs, copies the game folder once, starts the app, follows
+  logcat into `local/apk/logcat.txt`. The emulator runs headless (software GPU) unless
+  `WA_EMU_WINDOW=1`.
+- Game folder: pushing it into `Android/data/<package>/files` (shared storage, FUSE) rebooted
+  the emulator twice mid-copy. It now goes to the app's internal `files/game`: a tar pushed to
+  `/data/local/tmp`, unpacked by the app's own uid (`run-as`, so the APK is debuggable). The
+  host looks there first, then in `Android/data/.../files/game`; our data and logs stay in
+  `Android/data/.../files/data` (readable with adb).
+- Screen: in GLES mode WA draws into a frame buffer of its window's size, and SwapBuffers
+  scales it to the real surface, fitted and centred with black bars (`user_view_rect` in
+  `message.c`); mouse and touch points are mapped back through the same rectangle (desktop:
+  unchanged, the window is the guest's size). SDL text input is not started on Android (it
+  opens the on-screen keyboard; phase 7).
+- Emulator result (x86_64, Android 14, software GPU): boot, intro, title screen and main menu
+  (a tap is a click), ~66 frames/s. Not yet: sound, a match, the phone (arm64), the gate.

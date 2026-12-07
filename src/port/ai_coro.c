@@ -12,6 +12,7 @@
  * the CRT's setjmp/longjmp would.
  */
 #define RECOMP_GENERATED_CODE
+#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,6 +38,19 @@ typedef struct {
     RecompMmx mm[8];
 } CpuSnap;
 
+/* The jump back to the AI thread's base. The builtin pair does no unwinding
+ * (MinGW's longjmp walks SEH unwind data); it exists on x86 only, and on
+ * other hosts the C library's pair is as plain. */
+#if defined(__x86_64__) || defined(__i386__)
+typedef void *ExitJb[5];
+#define EXIT_SETJMP(jb)  __builtin_setjmp(jb)
+#define EXIT_LONGJMP(jb) __builtin_longjmp(jb, 1)
+#else
+typedef jmp_buf ExitJb;
+#define EXIT_SETJMP(jb)  setjmp(jb)
+#define EXIT_LONGJMP(jb) longjmp(jb, 1)
+#endif
+
 typedef struct {
     uint32_t ctx;
     SDL_Thread *thread;
@@ -45,7 +59,7 @@ typedef struct {
     CpuSnap snap;
     int done;
     int abandoned;      /* restarted by the game: the parked thread is to leave */
-    void *exit_jb[5];   /* __builtin_setjmp buffer at the base of the AI thread */
+    ExitJb exit_jb;     /* jump buffer at the base of the AI thread */
 } Coro;
 
 #define CORO_MAX 16
@@ -146,7 +160,7 @@ static void handoff(Coro *c, SDL_Semaphore *wake, SDL_Semaphore *wait)
     snap_save(&c->snap);
     SDL_SignalSemaphore(wake);
     SDL_WaitSemaphore(wait);
-    if (wait == c->to_ai && c->abandoned) __builtin_longjmp(c->exit_jb, 1);
+    if (wait == c->to_ai && c->abandoned) EXIT_LONGJMP(c->exit_jb);
     snap_load(&c->snap);
 }
 
@@ -172,7 +186,7 @@ static int SDLCALL ai_thread(void *arg)
     SDL_WaitSemaphore(c->to_ai);
     if (c->abandoned) return 0;
     /* Lifted frames are plain C frames: jumping over them unwinds nothing. */
-    if (__builtin_setjmp(c->exit_jb)) return 0;
+    if (EXIT_SETJMP(c->exit_jb)) return 0;
     snap_load(&c->snap);
     regs_load(&c->ai);
     MEM32(ctx + 0x34) = 1;

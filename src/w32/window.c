@@ -6,6 +6,7 @@
  * our built-in classes) called with call_wndproc.
  */
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "user.h"
 

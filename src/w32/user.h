@@ -193,4 +193,8 @@ static inline void rect_set(uint32_t r, int32_t l, int32_t t, int32_t rr, int32_
     RL(r) = l; RT_(r) = t; RR(r) = rr; RB(r) = b;
 }
 
+void user_view_rect(float *x, float *y, float *w, float *h); /* guest client area in the SDL window */
+void user_client_size(int *w, int *h);                       /* guest client size in pixels */
+int gl_use_gles(void);                 /* opengl.c: GL calls translated to OpenGL ES 2.0 */
+
 #endif
