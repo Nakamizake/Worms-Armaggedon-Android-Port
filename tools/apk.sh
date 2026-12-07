@@ -37,7 +37,13 @@ NAME=wa_port
 if [ -n "$WA_BUNDLE_GAME" ]; then
     GAME=${WA_GAME_DIR:-"/c/Program Files (x86)/Steam/steamapps/common/Worms Armageddon"}
     echo "bundling the game folder: $GAME"
-    tar -cf "$OUT/game.tar" -C "$GAME" .
+    # The game as installed, without what its owner made by playing: teams and their
+    # stats (the save), replays, chat logs, saved maps, the last maps and their thumbnails,
+    # and WormKit modules (Windows DLLs). The folders stay, empty.
+    tar -cf "$OUT/game.tar" -C "$GAME" \
+        --exclude='./User/Teams/*' --exclude='./User/Games/*' --exclude='./User/Logs/*' \
+        --exclude='./User/SavedLevels/*' --exclude='./custom.dat' --exclude='./thumb*.dat' \
+        --exclude='./wk*.dll' --exclude='./wk*.ini' --exclude='./steam_appid.txt' .
     # Names this tar: the app unpacks again only when it changes.
     echo "$(date +%Y%m%d%H%M%S)-$(stat -c %s "$OUT/game.tar")" > "$OUT/game.id"
     FILES="$FILES assets/game.id=$OUT/game.id assets/game.tar=$OUT/game.tar"

@@ -300,12 +300,72 @@ void reg_key_create(const char *path)
     SDL_UnlockMutex(g_lock);
 }
 
+/*
+ * Options this host decides. WA's options screens still show them, but what is picked
+ * there is not kept, and the game always reads the value below:
+ * - Renderer: OpenGL (shader) is the only renderer this host has (opengl.c);
+ * - Android: no windowed mode (the window is the screen), no WormKit modules (Windows
+ *   DLLs: nothing to load them).
+ * And on Android a match size (Options' list or "Custom Resolution") that is not one
+ * of the screen's own shape (user32.c) reads as unset, so WA takes the default size.
+ */
+#define OPTIONS_KEY "HKEY_CURRENT_USER\\Software\\Team17SoftwareLTD\\WormsArmageddon\\Options"
+static const struct { const char *name; uint32_t value; int android_only; } k_locked[] = {
+    { "Renderer", 6, 0 },
+    { "WindowedMode", 0, 1 },
+    { "LoadWormKitModules", 0, 1 },
+};
+
+static int option_locked(const char *path, const char *name, uint32_t *value)
+{
+    size_t i;
+    if (!name || SDL_strcasecmp(path, OPTIONS_KEY)) return 0;
+    for (i = 0; i < sizeof(k_locked) / sizeof(k_locked[0]); i++) {
+#ifndef __ANDROID__
+        if (k_locked[i].android_only) continue;
+#endif
+        if (!SDL_strcasecmp(name, k_locked[i].name)) { *value = k_locked[i].value; return 1; }
+    }
+    return 0;
+}
+
+#ifdef __ANDROID__
+extern int w32_screen_mode_ok(int w, int h);
+
+/* Caller holds g_lock. */
+static int match_size_bad(const char *path, const char *name)
+{
+    RegKey *k;
+    RegValue *x, *y;
+    if (!name || SDL_strcasecmp(path, OPTIONS_KEY)) return 0;
+    if (SDL_strcasecmp(name, "DisplayXSize") && SDL_strcasecmp(name, "DisplayYSize")) return 0;
+    k = key_find(path);
+    x = k ? value_find(k, "DisplayXSize") : NULL;
+    y = k ? value_find(k, "DisplayYSize") : NULL;
+    if (!x || !y || x->size != 4 || y->size != 4) return 0;
+    return !w32_screen_mode_ok((int)*(uint32_t *)x->data, (int)*(uint32_t *)y->data);
+}
+#endif
+
 int reg_value_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size)
 {
     RegKey *k;
     RegValue *v;
+    uint32_t locked;
     int r = 0;
+    if (option_locked(path, name, &locked)) {
+        if (type) *type = 4;                                /* REG_DWORD */
+        if (data) {
+            if (!size || *size < 4) { if (size) *size = 4; return 234; }
+            memcpy(data, &locked, 4);
+        }
+        if (size) *size = 4;
+        return 0;
+    }
     SDL_LockMutex(g_lock);
+#ifdef __ANDROID__
+    if (match_size_bad(path, name)) { r = 2; goto out; }
+#endif
     k = key_find(path);
     v = k ? value_find(k, name ? name : "") : NULL;
     if (!v) { r = 2; goto out; }                       /* ERROR_FILE_NOT_FOUND */
@@ -322,6 +382,8 @@ out:
 
 void reg_value_set(const char *path, const char *name, uint32_t type, const void *data, uint32_t size)
 {
+    uint32_t locked;
+    if (option_locked(path, name, &locked)) return;           /* not kept */
     SDL_LockMutex(g_lock);
     value_set(key_create(path), name ? name : "", type, data, size);
     reg_save();
@@ -533,12 +595,7 @@ int settings_load(void)
     /* The game lives at WA_GUEST_ROOT for the guest, whatever the seed says. */
     reg_value_set("HKEY_CURRENT_USER\\Software\\Team17SoftwareLTD\\WormsArmageddon", "PATH", 1,
                   WA_GUEST_ROOT, (uint32_t)strlen(WA_GUEST_ROOT) + 1);
-    /* The only renderer this host has: OpenGL shader (Options\Renderer = 6). */
-    {
-        uint32_t six = 6;
-        reg_value_set("HKEY_CURRENT_USER\\Software\\Team17SoftwareLTD\\WormsArmageddon\\Options", "Renderer", 4,
-                      &six, 4);
-    }
+    /* Options\Renderer and a few others are decided here: option_locked(). */
     /* Region (the nation flag default), as on the user's PC. */
     if (reg_value_get("HKEY_CURRENT_USER\\Control Panel\\International\\Geo", "Nation", NULL, NULL, NULL)) {
         reg_value_set("HKEY_CURRENT_USER\\Control Panel\\International\\Geo", "Nation", 1, "32", 3);

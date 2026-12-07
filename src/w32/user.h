@@ -169,6 +169,7 @@ void set_active(uint32_t hwnd);
 /* ---- the SDL window ---- */
 void w32_video_init(void);
 void w32_screen_size(int *w, int *h);
+int w32_screen_mode_ok(int w, int h);   /* one of the sizes EnumDisplaySettings lists */
 SDL_Window *user_sdl_window(void);
 uint32_t user_sdl_hwnd(void);
 SDL_Window *user_bind_sdl(uint32_t hwnd);    /* creates the SDL window for a top-level window */

@@ -54,8 +54,8 @@ void w32_video_init(void)
     g_video_up = 1;
 }
 
-/* Desktop size in pixels. */
-void w32_screen_size(int *w, int *h)
+/* The real display in pixels. */
+static void real_screen_size(int *w, int *h)
 {
     const SDL_DisplayMode *m;
     w32_video_init();
@@ -64,6 +64,55 @@ void w32_screen_size(int *w, int *h)
     *w = (int)(m->w * (m->pixel_density > 0 ? m->pixel_density : 1.0f) + 0.5f);
     *h = (int)(m->h * (m->pixel_density > 0 ? m->pixel_density : 1.0f) + 0.5f);
 }
+
+#ifdef __ANDROID__
+/* A phone has about as many pixels as a PC monitor on a twentieth of its area, and WA
+ * draws a match one game pixel per screen pixel: at the phone's own size the worms are
+ * tiny. So the game sees a smaller screen of the phone's shape (opengl.c scales it up to
+ * the real one), and EnumDisplaySettings lists that shape at a few heights: WA's own
+ * resolution option then works as a zoom. WA_SCREEN_H picks the default height. */
+static const int k_heights[] = { 480, 540, 600, 720, 900, 1080 };
+#define N_HEIGHTS ((int)(sizeof(k_heights) / sizeof(k_heights[0])))
+
+static void shape_size(int hv, int *w, int *h)
+{
+    int rw, rh;
+    real_screen_size(&rw, &rh);
+    if (rh > rw) { int t = rw; rw = rh; rh = t; }          /* landscape */
+    if (hv > rh) hv = rh;
+    *h = hv;
+    *w = (int)((double)hv * rw / rh / 8.0 + 0.5) * 8;   /* a multiple of 8, like PC modes */
+}
+
+/* Mode i of the list (heights up to the real one, then the real size); 0 past the end. */
+static int screen_mode(int i, int *w, int *h)
+{
+    int rw, rh, n = 0, k;
+    real_screen_size(&rw, &rh);
+    if (rh > rw) { int t = rw; rw = rh; rh = t; }
+    for (k = 0; k < N_HEIGHTS && k_heights[k] < rh; k++, n++)
+        if (n == i) { shape_size(k_heights[k], w, h); return 1; }
+    if (n == i) { *w = rw; *h = rh; return 1; }
+    return 0;
+}
+
+int w32_screen_mode_ok(int w, int h)
+{
+    int i, mw, mh;
+    for (i = 0; screen_mode(i, &mw, &mh); i++)
+        if (mw == w && mh == h) return 1;
+    return 0;
+}
+
+void w32_screen_size(int *w, int *h)
+{
+    const char *e = getenv("WA_SCREEN_H");
+    shape_size(e && atoi(e) > 0 ? atoi(e) : 600, w, h);
+}
+#else
+int w32_screen_mode_ok(int w, int h) { (void)w; (void)h; return 1; }
+void w32_screen_size(int *w, int *h) { real_screen_size(w, h); }
+#endif
 
 /* Windows 10 at 100% scale, classic metrics. */
 W32(GetSystemMetrics)
@@ -357,11 +406,16 @@ W32(EnumDisplaySettingsA)
         w32_screen_size(&w, &h);
         if (m && m->refresh_rate > 0) hz = m->refresh_rate;
     } else {
+#ifdef __ANDROID__
+        if (!screen_mode((int)i, &w, &h)) { SDL_free(modes); RET(3, 0); }
+        (void)count;
+#else
         /* Windows lists each size at 8, 16 and 32 bits; we list 32 only. */
         if (!modes || (int)i >= count) { SDL_free(modes); RET(3, 0); }
         w = modes[i]->w;
         h = modes[i]->h;
         hz = modes[i]->refresh_rate > 0 ? modes[i]->refresh_rate : 60.0f;
+#endif
     }
     SDL_free(modes);
     memset((uint8_t *)G2H(dm) + 0x24, 0, 156 - 0x24);

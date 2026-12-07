@@ -619,6 +619,12 @@ SDL_Window *user_bind_sdl(uint32_t hwnd)
     w32_video_init();
     client_size(w, &cw, &ch);
     if (!(w->style & WS_CAPTION)) flags |= SDL_WINDOW_BORDERLESS;
+#ifdef __ANDROID__
+    /* The whole screen: SDL hides the system bars (immersive) and lets the window run
+     * under the camera cutout; the guest's client area is scaled into it (opengl.c). */
+    flags |= SDL_WINDOW_FULLSCREEN;
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");          /* touch_event() does it */
+#endif
     if (gl_use_gles()) {                                    /* opengl.c translates to ES 2.0 */
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
@@ -653,9 +659,11 @@ void user_sdl_sync(Wnd *w)
     }
     client_size(w, &cw, &ch);
     if (cw != g_sdl_w || ch != g_sdl_h) {
+#ifndef __ANDROID__                                         /* there the window is the screen */
         float d = SDL_GetWindowPixelDensity(g_sdl_win);
         if (d <= 0) d = 1;
         SDL_SetWindowSize(g_sdl_win, (int)(cw / d + 0.5f), (int)(ch / d + 0.5f));
+#endif
         g_sdl_w = cw;
         g_sdl_h = ch;
         port_log("[USER] SDL window size %dx%d\n", cw, ch);
@@ -894,9 +902,111 @@ static void text_event(const char *s)
 
 static int g_quit_posted;
 
+/*
+ * Touch as a mouse (Android; SDL's own touch-to-mouse is off there). One finger:
+ * - a tap is a left click where it lands;
+ * - held still for TOUCH_HOLD_MS it is the right button, down until the finger lifts
+ *   (WA's right click: map editor, weapon menu in a match);
+ * - moved first, it is a left-button drag from where it landed.
+ * While WA hides the cursor and reads relative motion (a match), the finger's motion
+ * moves the game's cursor by as much as it moves on the screen.
+ */
+#define TOUCH_HOLD_MS  450
+#define TOUCH_UP_MS    60                  /* a tap's release: WA also polls GetKeyState */
+enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT };
+static int g_touch, g_touch_up_b = -1;
+static SDL_FingerID g_touch_finger;
+static float g_touch_x0, g_touch_y0, g_touch_x, g_touch_y;
+static uint64_t g_touch_t0, g_touch_up_at;
+
+static void touch_point(float x, float y)
+{
+    g_touch_x = x;
+    g_touch_y = y;
+    if (!g_rel) sdl_to_screen(x, y, &g_mouse_x, &g_mouse_y);
+    mouse_moved();
+}
+
+static void touch_event(const SDL_TouchFingerEvent *f)
+{
+    int ww = 1, wh = 1;
+    float x, y, slop;
+    if (!g_sdl_win || f->touchID == SDL_MOUSE_TOUCHID) return;   /* a real mouse has its own events */
+    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
+    x = f->x * (float)ww;
+    y = f->y * (float)wh;
+    slop = (float)wh * 0.03f;                                 /* a finger's wobble */
+    if (f->type == SDL_EVENT_FINGER_DOWN) {
+        if (g_touch != T_NONE) return;                        /* one finger only, for now */
+        g_touch = T_PENDING;
+        g_touch_finger = f->fingerID;
+        g_touch_t0 = SDL_GetTicks();
+        g_touch_x0 = g_touch_x = x;
+        g_touch_y0 = g_touch_y = y;
+        if (!g_rel) touch_point(x, y);
+        return;
+    }
+    if (g_touch == T_NONE || f->fingerID != g_touch_finger) return;
+    if (f->type == SDL_EVENT_FINGER_MOTION) {
+        if (g_touch == T_PENDING) {
+            if (SDL_fabsf(x - g_touch_x0) < slop && SDL_fabsf(y - g_touch_y0) < slop) return;
+            g_touch = T_LEFT;                                 /* a drag: press where it landed */
+            mouse_button(0, 1);
+        }
+        if (g_rel) relative_motion(x - g_touch_x, y - g_touch_y);
+        touch_point(x, y);
+        return;
+    }
+    /* Lifted (or cancelled). */
+    if (g_touch == T_PENDING) {                               /* a tap */
+        mouse_button(0, 1);
+        g_touch_up_b = 0;
+        g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
+    } else {
+        mouse_button(g_touch == T_RIGHT ? 2 : 0, 0);
+    }
+    g_touch = T_NONE;
+}
+
+/* Time-driven steps (the hold turning into the right button, a tap's release);
+ * the most ms until the next one. */
+static uint32_t touch_tick(void)
+{
+    uint64_t now = SDL_GetTicks();
+    uint32_t next = 0xFFFFFFFFu;
+    if (g_touch_up_b >= 0) {
+        if (now >= g_touch_up_at) {
+            int b = g_touch_up_b;
+            g_touch_up_b = -1;
+            mouse_button(b, 0);
+        } else {
+            next = (uint32_t)(g_touch_up_at - now);
+        }
+    }
+    if (g_touch == T_PENDING) {
+        if (now >= g_touch_t0 + TOUCH_HOLD_MS) {
+            g_touch = T_RIGHT;
+            mouse_button(2, 1);
+        } else {
+            next = SDL_min(next, (uint32_t)(g_touch_t0 + TOUCH_HOLD_MS - now));
+        }
+    }
+    return next;
+}
+
 static void handle_event(const SDL_Event *e)
 {
     switch (e->type) {
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
+#ifdef __ANDROID__
+        if (e->tfinger.windowID == SDL_GetWindowID(g_sdl_win)) touch_event(&e->tfinger);
+#else
+        (void)touch_event;                                  /* the desktop: SDL's touch-as-mouse */
+#endif
+        break;
     case SDL_EVENT_MOUSE_MOTION:
         if (e->motion.windowID != SDL_GetWindowID(g_sdl_win)) break;
         if (g_rel) relative_motion(e->motion.xrel, e->motion.yrel);
@@ -1039,6 +1149,7 @@ static void pump_sdl(void)
     SDL_Event e;
     if (!g_sdl_win || cur_tid() != g_sdl_tid) return;
     while (SDL_PollEvent(&e)) handle_event(&e);
+    touch_tick();
     test_input();
 }
 
@@ -1131,7 +1242,9 @@ static void wait_for(MsgQueue *q, uint32_t ms)
     if (q->tid == g_sdl_tid && g_sdl_win) {
         SDL_Event e;
         SDL_UnlockMutex(g_mq_lock);
-        if (SDL_WaitEventTimeout(&e, (Sint32)ms)) handle_event(&e);
+        ms = SDL_min(ms, touch_tick());                     /* a held finger turns into a right click */
+        if (ms && SDL_WaitEventTimeout(&e, (Sint32)SDL_min(ms, 0x7FFFFFFFu))) handle_event(&e);
+        touch_tick();
         SDL_LockMutex(g_mq_lock);
     } else {
         SDL_WaitConditionTimeout(q->cond, g_mq_lock, (Sint32)ms);

@@ -373,3 +373,23 @@ SDLActivity Java classes.
   intro, menus and a quick match start. Nothing to do in the match yet: no in-game controls
   (phase 7). That phone's USB adb link kept dropping ("read failed" right after connecting),
   so no phone logcat yet; wireless debugging is the way to get one.
+
+### Phase 7 progress (2026-12-07)
+- Whole screen: the SDL window is fullscreen on Android, so SDL hides the system bars
+  (immersive) and lets it run under the camera cutout. Menus (640x480) fill the height.
+- Match size: a phone has a PC monitor's pixels in a twentieth of its area, and WA draws a
+  match 1:1, so at the native size the worms were tiny. The game now sees a smaller screen of
+  the phone's shape (`user32.c`: 600 lines by default, `WA_SCREEN_H`), and EnumDisplaySettings
+  lists that shape at 480-1080 lines plus the native size: WA's own resolution option is the
+  zoom. A saved size that is not in that list (other screen, "Custom Resolution") reads as
+  unset. The GLES frame buffer is that size, scaled to the screen.
+- Locked options (`settings.c`, `option_locked`): the renderer (OpenGL shader, everywhere),
+  windowed mode and WormKit modules (Android). WA's options still show them and keep a choice
+  in memory, but it applies them only after a restart, and the registry then reads our value:
+  a match after picking Direct3D still drew with OpenGL.
+- Touch (`message.c`, `touch_event`): a tap is a left click, a finger held still for 450 ms is
+  the right button until it lifts (weapon menu in a match, map editor), a finger moved first is
+  a left drag. In a match (relative mouse) the finger's motion moves WA's cursor; WA's weapon
+  panel then still clicks where its own cursor is, not under the finger: next step.
+- The bundled game leaves out its owner's play data: teams (the save), replays, logs, saved
+  maps, last maps and thumbnails, WormKit modules. WA starts fine without them.
