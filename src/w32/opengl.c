@@ -24,6 +24,7 @@
 
 #include "user.h"
 #include "gdi.h"
+#include "touchpad.h"
 
 #include <SDL3/SDL_opengl.h>
 
@@ -102,7 +103,8 @@ static double argd(int n)
     F(void, glUseProgram, (GLuint)) \
     F(void, glActiveTexture, (GLenum)) \
     F(void, glDeleteShader, (GLuint)) \
-    F(void, glDeleteProgram, (GLuint))
+    F(void, glDeleteProgram, (GLuint)) \
+    F(void, glBlendFunc, (GLenum, GLenum))
 
 #define F_DECL(ret, name, params) typedef ret (APIENTRY *PF_##name) params; static PF_##name p_##name;
 GL_FUNCS(F_DECL)
@@ -271,7 +273,9 @@ static struct {
     int unit1d[MAX_1D];
 } g_progs[GL_TRACK];
 static GLuint g_our_vs, g_fallback_prog;
-static GLint g_fallback_mvp, g_fallback_tex_on;
+static GLint g_fallback_mvp, g_fallback_tex_on, g_fallback_alpha;
+static GLuint g_pad_tex;      /* touch buttons' atlas (touchpad.c) */
+static int g_blend_on;         /* WA's GL_BLEND, put back after the buttons */
 
 /* Desktop GL binds a 1D and a 2D texture on each unit at once (WA keeps its
  * palette and its frame on one unit while it uploads them); ES has one. What
@@ -293,6 +297,7 @@ static void gles_reset(void)
     g_cur_prog = 0;
     g_fbo = g_fbo_tex = 0;
     g_fbo_w = g_fbo_h = 0;
+    g_pad_tex = 0;
 }
 
 static void gles_fbo_bind(void)
@@ -412,8 +417,9 @@ static const char k_fallback_fs[] =
     "precision mediump float;\n"
     "uniform sampler2D wa_tex;\n"
     "uniform float wa_tex_on;\n"
+    "uniform float wa_alpha;\n"               /* touch buttons: premultiplied, faded */
     "varying vec4 wa_tc;\n"
-    "void main() { gl_FragColor = wa_tex_on > 0.5 ? texture2D(wa_tex, wa_tc.xy) : vec4(1.0); }\n";
+    "void main() { gl_FragColor = (wa_tex_on > 0.5 ? texture2D(wa_tex, wa_tc.xy) : vec4(1.0)) * wa_alpha; }\n";
 
 static void gles_init_programs(void)
 {
@@ -433,6 +439,10 @@ static void gles_init_programs(void)
     p_glDeleteShader(fs);
     g_fallback_mvp = p_glGetUniformLocation(g_fallback_prog, "wa_MVP");
     g_fallback_tex_on = p_glGetUniformLocation(g_fallback_prog, "wa_tex_on");
+    g_fallback_alpha = p_glGetUniformLocation(g_fallback_prog, "wa_alpha");
+    p_glUseProgram(g_fallback_prog);
+    p_glUniform1f(g_fallback_alpha, 1.0f);
+    p_glUseProgram(g_cur_prog);
 }
 
 /* WA's GLSL 1.10 fragment shader as GLSL ES 1.00. */
@@ -560,7 +570,6 @@ static void gles_tex_image(GLenum target, GLint level, GLint internal, int w, in
         g_tex_opaque[tex] = internal == GL_RGB || internal == 3 || internal == 0x8051 /* RGB8 */ ||
                             internal == 0x8050 /* RGB5 */ || internal == 0x804F /* RGB4 */;
     px = gles_pixels(tex < sizeof(g_tex_opaque) && g_tex_opaque[tex], format, type, w, h, data, &f, &t, &tmp);
-    if (tmp) p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     if (sub) p_glTexSubImage2D(GL_TEXTURE_2D, level, xo, yo, w, h, f, t, px);
     else p_glTexImage2D(GL_TEXTURE_2D, level, (GLint)f, w, h, 0, f, t, px);
     if (tmp) {
@@ -786,6 +795,7 @@ W32(glEnable)
 {
     if (g_gles) {
         if (ARG(0) == GL_TEXTURE_2D || ARG(0) == GL_TEXTURE_1D_) { g_tex2d_on = 1; RET(1, 0); }
+        if (ARG(0) == GL_BLEND) g_blend_on = 1;
         if (ARG(0) == GL_BLEND || ARG(0) == GL_SCISSOR_TEST || ARG(0) == GL_DEPTH_TEST || ARG(0) == GL_CULL_FACE ||
             ARG(0) == GL_DITHER || ARG(0) == GL_STENCIL_TEST)
             p_glEnable(ARG(0));
@@ -799,6 +809,7 @@ W32(glDisable)
 {
     if (g_gles) {
         if (ARG(0) == GL_TEXTURE_2D || ARG(0) == GL_TEXTURE_1D_) { g_tex2d_on = 0; RET(1, 0); }
+        if (ARG(0) == GL_BLEND) g_blend_on = 0;
         if (ARG(0) == GL_BLEND || ARG(0) == GL_SCISSOR_TEST || ARG(0) == GL_DEPTH_TEST || ARG(0) == GL_CULL_FACE ||
             ARG(0) == GL_DITHER || ARG(0) == GL_STENCIL_TEST)
             p_glDisable(ARG(0));
@@ -1182,6 +1193,48 @@ static void test_shot(SDL_Window *win)
     }
 }
 
+/* The touch buttons over the frame (window units, top-down), on unit 0, with
+ * the fallback program bound. */
+static void gles_draw_pad(int ww, int wh)
+{
+    TouchQuad tq[16];
+    GVert q[4];
+    int i, n;
+    touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
+    n = touchpad_quads(tq, 16);
+    if (n <= 0 || ww <= 0 || wh <= 0) return;
+    if (!g_pad_tex) {
+        int aw, ah;
+        const uint8_t *px = touchpad_atlas(&aw, &ah);
+        if (!px) return;
+        p_glGenTextures(1, &g_pad_tex);
+        p_glBindTexture(GL_TEXTURE_2D, g_pad_tex);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, aw, ah, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    p_glBindTexture(GL_TEXTURE_2D, g_pad_tex);
+    p_glEnable(GL_BLEND);
+    p_glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);    /* premultiplied */
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
+    p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
+    for (i = 0; i < n; i++) {
+        float x0 = tq[i].x / (float)ww * 2.0f - 1.0f, x1 = (tq[i].x + tq[i].w) / (float)ww * 2.0f - 1.0f;
+        float yt = 1.0f - tq[i].y / (float)wh * 2.0f, yb = 1.0f - (tq[i].y + tq[i].h) / (float)wh * 2.0f;
+        q[0].x = x0; q[0].y = yb; q[0].s = tq[i].u0; q[0].t = tq[i].v1;
+        q[1].x = x1; q[1].y = yb; q[1].s = tq[i].u1; q[1].t = tq[i].v1;
+        q[2].x = x0; q[2].y = yt; q[2].s = tq[i].u0; q[2].t = tq[i].v0;
+        q[3].x = x1; q[3].y = yt; q[3].s = tq[i].u1; q[3].t = tq[i].v0;
+        p_glUniform1f(g_fallback_alpha, tq[i].alpha);
+        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    p_glUniform1f(g_fallback_alpha, 1.0f);
+    if (!g_blend_on) p_glDisable(GL_BLEND);
+    p_glBindTexture(GL_TEXTURE_2D, g_fbo_tex);        /* g_real[0] */
+}
+
 /* GLES mode: WA's frame (in g_fbo) onto the window, fitted, black bars. */
 static void gles_present(SDL_Window *win)
 {
@@ -1213,13 +1266,16 @@ static void gles_present(SDL_Window *win)
     p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
     g_real[0] = g_fbo_tex;
-    if (g_unit != 0) p_glActiveTexture(GL_TEXTURE0 + g_unit);
     p_glBindBuffer(GL_ARRAY_BUFFER, 0);
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
     p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
     p_glEnableVertexAttribArray(0);
     p_glEnableVertexAttribArray(1);
+    if (g_blend_on) p_glDisable(GL_BLEND);
     p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gles_draw_pad(ww, wh);
+    if (g_blend_on) p_glEnable(GL_BLEND);
+    if (g_unit != 0) p_glActiveTexture(GL_TEXTURE0 + g_unit);
     SDL_GL_SwapWindow(win);
     /* WA's state back: its buffer, viewport and program. */
     gles_fbo_bind();

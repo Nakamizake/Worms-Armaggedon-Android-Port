@@ -15,6 +15,7 @@
 #include <stdlib.h>
 
 #include "user.h"
+#include "touchpad.h"
 
 /* ------------------------------------------------------------------ */
 /* Queues                                                              */
@@ -935,6 +936,7 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     SDL_GetWindowSize(g_sdl_win, &ww, &wh);
     x = f->x * (float)ww;
     y = f->y * (float)wh;
+    if (touchpad_finger(f->type, f->fingerID, x, y)) return;   /* an on-screen button's */
     slop = (float)wh * 0.03f;                                 /* a finger's wobble */
     if (f->type == SDL_EVENT_FINGER_DOWN) {
         if (g_touch != T_NONE) return;                        /* one finger only, for now */
@@ -953,7 +955,8 @@ static void touch_event(const SDL_TouchFingerEvent *f)
             g_touch = T_LEFT;                                 /* a drag: press where it landed */
             mouse_button(0, 1);
         }
-        if (g_rel) relative_motion(x - g_touch_x, y - g_touch_y);
+        /* In a match the map follows the finger (the camera goes the other way). */
+        if (g_rel) relative_motion(g_touch_x - x, g_touch_y - y);
         touch_point(x, y);
         return;
     }
@@ -967,6 +970,19 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     }
     g_touch = T_NONE;
 }
+
+/* For touchpad.c: a key or a mouse button, as if from the keyboard or mouse. */
+void user_key(SDL_Scancode sc, int down)
+{
+    SDL_KeyboardEvent e;
+    SDL_zero(e);
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.scancode = sc;
+    e.down = down != 0;
+    key_event(&e);
+}
+
+void user_mouse_button(int b, int down) { mouse_button(b, down); }
 
 /* Time-driven steps (the hold turning into the right button, a tap's release);
  * the most ms until the next one. */

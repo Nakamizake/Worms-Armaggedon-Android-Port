@@ -21,9 +21,22 @@ w() { cygpath -w "$1"; }
 for abi in $ABIS; do tools/android_build.sh "$abi"; done
 
 VC=$(date +%y%m%d%H)
+# The launcher icon is the game's own (WA.exe's, extracted into local/ by tools/exe_icon.py):
+# the repository carries none. Without WA.exe the app keeps Android's default icon.
+WA_EXE=${WA_GAME_DIR:-"/c/Program Files (x86)/Steam/steamapps/common/Worms Armageddon"}/WA.exe
+MANIFEST=android/AndroidManifest.xml
+RES=
+rm -rf "$OUT/res" && mkdir -p "$OUT/res/mipmap-xxxhdpi"
+if [ -f "$WA_EXE" ] && python tools/exe_icon.py "$WA_EXE" "$OUT/res/mipmap-xxxhdpi/ic_launcher.png" 192; then
+    "$WA_BUILD_TOOLS/aapt2.exe" compile -o "$(w "$OUT/res")" "$(w "$OUT/res/mipmap-xxxhdpi/ic_launcher.png")"
+    RES="$(w "$OUT/res/mipmap-xxxhdpi_ic_launcher.png.flat")"
+    MANIFEST=$OUT/AndroidManifest.xml
+    sed 's|android:label="W:A Port"|android:label="W:A Port"\n        android:icon="@mipmap/ic_launcher"|' \
+        android/AndroidManifest.xml > "$MANIFEST"
+fi
 "$WA_BUILD_TOOLS/aapt2.exe" link -o "$OUT/base.apk" -I "$(w "$WA_ANDROID_JAR")" \
-    --debug-mode --manifest "$(w android/AndroidManifest.xml)" --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code "$VC" --version-name "0.1.$VC"
+    --debug-mode --manifest "$(w "$MANIFEST")" --min-sdk-version 29 --target-sdk-version 34 \
+    --version-code "$VC" --version-name "0.1.$VC" $RES
 
 rm -rf "$OUT/dex" && mkdir -p "$OUT/dex"
 "$WA_BUILD_TOOLS/d8.bat" --release --min-api 29 --lib "$(w "$WA_ANDROID_JAR")" --output "$(w "$OUT/dex")" \

@@ -196,6 +196,9 @@ static inline void rect_set(uint32_t r, int32_t l, int32_t t, int32_t rr, int32_
 
 void user_view_rect(float *x, float *y, float *w, float *h); /* guest client area in the SDL window */
 void user_client_size(int *w, int *h);                       /* guest client size in pixels */
+int user_cursor_hidden(void);
+void user_key(SDL_Scancode sc, int down);                    /* touchpad.c's buttons */
+void user_mouse_button(int b, int down);                     /* 0 left, 1 middle, 2 right */
 int gl_use_gles(void);                 /* opengl.c: GL calls translated to OpenGL ES 2.0 */
 
 #endif
