@@ -4,7 +4,12 @@
 #   tools/apk.sh [abi...]        (default: arm64-v8a; the emulator wants x86_64)
 # Output: local/apk/wa_port.apk, debuggable (tools/android_run.sh copies the game with run-as),
 # signed with a local debug key (local/apk/debug.keystore).
-# The game data is NOT in the APK: it goes to Android/data/<package>/files/game.
+# The game data is NOT in that APK: tools/android_run.sh copies it to the app's files/game.
+#
+# WA_BUNDLE_GAME=1: local/apk/wa_port_full.apk instead, carrying the game folder
+# (WA_GAME_DIR, default the Steam install) as assets/game.tar; the app unpacks it into
+# its files/game on first start. For the owner's own tests only: it holds the game, so it
+# stays in local/ (git-ignored) and is never published or shared.
 set -e
 cd "$(dirname "$0")/.."
 . tools/android_env.sh
@@ -28,6 +33,16 @@ FILES="classes.dex=$OUT/dex/classes.dex"
 for abi in $ABIS; do
     FILES="$FILES lib/$abi/libmain.so=build-android-$abi/libmain.so lib/$abi/libSDL3.so=$WA_SDL3_SDK/lib/$abi/libSDL3.so"
 done
+NAME=wa_port
+if [ -n "$WA_BUNDLE_GAME" ]; then
+    GAME=${WA_GAME_DIR:-"/c/Program Files (x86)/Steam/steamapps/common/Worms Armageddon"}
+    echo "bundling the game folder: $GAME"
+    tar -cf "$OUT/game.tar" -C "$GAME" .
+    # Names this tar: the app unpacks again only when it changes.
+    echo "$(date +%Y%m%d%H%M%S)-$(stat -c %s "$OUT/game.tar")" > "$OUT/game.id"
+    FILES="$FILES assets/game.id=$OUT/game.id assets/game.tar=$OUT/game.tar"
+    NAME=wa_port_full
+fi
 python tools/apk_zip.py "$OUT/base.apk" "$OUT/unaligned.apk" $FILES
 "$WA_BUILD_TOOLS/zipalign.exe" -p -f 4 "$(w "$OUT/unaligned.apk")" "$(w "$OUT/aligned.apk")"
 
@@ -36,6 +51,6 @@ if [ ! -f "$OUT/debug.keystore" ]; then
         -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=WA port debug"
 fi
 "$WA_BUILD_TOOLS/apksigner.bat" sign --ks "$(w "$OUT/debug.keystore")" --ks-pass pass:android \
-    --out "$(w "$OUT/wa_port.apk")" "$(w "$OUT/aligned.apk")"
+    --out "$(w "$OUT/$NAME.apk")" "$(w "$OUT/aligned.apk")"
 rm -f "$OUT/base.apk" "$OUT/unaligned.apk" "$OUT/aligned.apk"
-ls -la "$OUT/wa_port.apk"
+ls -la "$OUT/$NAME.apk"

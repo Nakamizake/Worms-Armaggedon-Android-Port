@@ -100,6 +100,115 @@ static void env_file_load(const char *path)
     }
     fclose(f);
 }
+
+/* A private test APK may carry the game folder (tools/apk.sh with WA_BUNDLE_GAME=1):
+ * assets/game.tar, and assets/game.id naming that tar. It is unpacked into the app's
+ * internal <dir> once per id (files of a later id are written over the old ones). */
+static int read_asset_text(const char *name, char *out, size_t n)
+{
+    SDL_IOStream *io = SDL_IOFromFile(name, "rb");
+    size_t got;
+    if (!io) return 0;
+    got = SDL_ReadIO(io, out, n - 1);
+    SDL_CloseIO(io);
+    out[got] = 0;
+    while (got && (out[got - 1] == '\n' || out[got - 1] == '\r')) out[--got] = 0;
+    return got > 0;
+}
+
+static uint64_t tar_octal(const char *p, int n)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 0; i < n && p[i]; i++)
+        if (p[i] >= '0' && p[i] <= '7') v = v * 8 + (uint64_t)(p[i] - '0');
+    return v;
+}
+
+static void bundle_unpack(const char *dir)
+{
+    char id[128], have[128], mark[1200], path[2048], name[1024], hdr[512];
+    static char buf[1 << 20];
+    SDL_IOStream *tar, *out;
+    uint64_t t0 = SDL_GetTicks(), files = 0, bytes = 0;
+    if (!read_asset_text("game.id", id, sizeof(id))) return;     /* not a bundled APK */
+    snprintf(mark, sizeof(mark), "%s/game.id", dir);
+    {
+        FILE *f = fopen(mark, "r");
+        have[0] = 0;
+        if (f) {
+            if (!fgets(have, sizeof(have), f)) have[0] = 0;
+            fclose(f);
+            have[strcspn(have, "\r\n")] = 0;
+        }
+    }
+    if (!strcmp(id, have)) return;
+    tar = SDL_IOFromFile("game.tar", "rb");
+    if (!tar) {
+        port_log("[BOOT] bundled game: no game.tar asset (%s)\n", SDL_GetError());
+        return;
+    }
+    port_log("[BOOT] unpacking the bundled game (%s) into %s\n", id, dir);
+    name[0] = 0;
+    while (SDL_ReadIO(tar, hdr, 512) == 512) {
+        uint64_t size = tar_octal(hdr + 124, 12), left;
+        char type = hdr[156];
+        const char *rel;
+        if (!hdr[0]) break;                                 /* end of archive */
+        if (type == 'L') {                                  /* GNU long name: the next entry's */
+            size_t n = (size_t)SDL_min(size, (uint64_t)sizeof(name) - 1);
+            SDL_ReadIO(tar, name, n);
+            name[n] = 0;
+            SDL_SeekIO(tar, (Sint64)(((size + 511) & ~(uint64_t)511) - n), SDL_IO_SEEK_CUR);
+            continue;
+        }
+        if (!name[0]) {
+            if (!memcmp(hdr + 257, "ustar", 5) && hdr[345])
+                snprintf(name, sizeof(name), "%.155s/%.100s", hdr + 345, hdr);
+            else
+                snprintf(name, sizeof(name), "%.100s", hdr);
+        }
+        rel = name;
+        while (rel[0] == '.' && rel[1] == '/') rel += 2;
+        snprintf(path, sizeof(path), "%s/%s", dir, rel);
+        name[0] = 0;
+        if (strstr(path, "/../")) {                         /* nothing outside dir */
+            SDL_SeekIO(tar, (Sint64)((size + 511) & ~(uint64_t)511), SDL_IO_SEEK_CUR);
+            continue;
+        }
+        if (type == '5') {
+            SDL_CreateDirectory(path);
+            continue;
+        }
+        if (type != '0' && type != 0) {                     /* links etc.: skipped */
+            SDL_SeekIO(tar, (Sint64)((size + 511) & ~(uint64_t)511), SDL_IO_SEEK_CUR);
+            continue;
+        }
+        {
+            char *slash = strrchr(path, '/');
+            if (slash) { *slash = 0; SDL_CreateDirectory(path); *slash = '/'; }
+        }
+        out = SDL_IOFromFile(path, "wb");
+        if (!out) port_log("[BOOT] cannot write %s: %s\n", path, SDL_GetError());
+        for (left = size; left;) {
+            size_t n = (size_t)SDL_min(left, (uint64_t)sizeof(buf)), got = SDL_ReadIO(tar, buf, n);
+            if (!got) break;
+            if (out) SDL_WriteIO(out, buf, got);
+            left -= got;
+        }
+        if (out) SDL_CloseIO(out);
+        SDL_SeekIO(tar, (Sint64)(((size + 511) & ~(uint64_t)511) - size), SDL_IO_SEEK_CUR);
+        files++;
+        bytes += size;
+    }
+    SDL_CloseIO(tar);
+    {
+        FILE *f = fopen(mark, "w");
+        if (f) { fprintf(f, "%s\n", id); fclose(f); }
+    }
+    port_log("[BOOT] bundled game unpacked: %llu files, %llu MB in %llu ms\n", (unsigned long long)files,
+             (unsigned long long)(bytes >> 20), (unsigned long long)(SDL_GetTicks() - t0));
+}
 #endif
 
 static int game_main(void)
@@ -146,11 +255,16 @@ int main(int argc, char **argv)
         return 1;
     }
     snprintf(g_host_game_dir, sizeof(g_host_game_dir), "%s/game", files);
+    snprintf(g_host_data_dir, sizeof(g_host_data_dir), "%s/data", files);
+    SDL_CreateDirectory(g_host_data_dir);
+    g_log_lock = SDL_CreateMutex();
+    open_log();                                             /* the unpacking below logs too */
     if (internal) {
+        snprintf(probe, sizeof(probe), "%s/game", internal);
+        bundle_unpack(probe);
         snprintf(probe, sizeof(probe), "%s/game/WA.exe", internal);
         if (SDL_GetPathInfo(probe, NULL)) snprintf(g_host_game_dir, sizeof(g_host_game_dir), "%s/game", internal);
     }
-    snprintf(g_host_data_dir, sizeof(g_host_data_dir), "%s/data", files);
     snprintf(env, sizeof(env), "%s/env.txt", files);
     env_file_load(env);
 #else
@@ -171,9 +285,11 @@ int main(int argc, char **argv)
             }
         }
     }
-    SDL_CreateDirectory(g_host_data_dir);
-    g_log_lock = SDL_CreateMutex();
-    open_log();
+    if (!g_log) {                                           /* Android opened it already */
+        SDL_CreateDirectory(g_host_data_dir);
+        g_log_lock = SDL_CreateMutex();
+        open_log();
+    }
     w32_trace = getenv("WA_TRACE_CALLS") && atoi(getenv("WA_TRACE_CALLS"));
 #ifdef _WIN32
     return game_main();

@@ -3,7 +3,8 @@
 # local/android-user/avd/wa_a14), copy the game folder there once, start it
 # and follow its log.
 #   tools/android_run.sh [seconds of log, default 60]
-# Env: WA_GAME_DIR (the PC's WA folder, default the Steam install),
+# Env: WA_APK (default local/apk/wa_port.apk; a *_full.apk carries the game), WA_FRESH=1
+#      (uninstall first), WA_GAME_DIR (the PC's WA folder, default the Steam install),
 #      WA_ENV (lines for <files>/env.txt, e.g. "WA_MUTE=1"; ';' separates lines).
 # On the device: /sdcard/Android/data/org.waport.android/files/{game,data,env.txt}.
 set -e
@@ -35,8 +36,13 @@ if ! adb get-state >/dev/null 2>&1; then
     done
 fi
 
-adb install --no-incremental -r "$(cygpath -w local/apk/wa_port.apk)"
-if ! adb shell "run-as $PKG ls files/game/WA.exe" >/dev/null 2>&1; then
+APK=${WA_APK:-local/apk/wa_port.apk}
+# WA_FRESH=1: uninstall first (drops the app's files: a clean first start).
+[ -z "$WA_FRESH" ] || adb uninstall $PKG >/dev/null 2>&1 || true
+adb install --no-incremental -r "$(cygpath -w "$APK")"
+# A full APK (WA_BUNDLE_GAME) unpacks the game itself on its first start.
+case "$APK" in *_full.apk) BUNDLED=1 ;; esac
+if [ -z "$BUNDLED" ] && ! adb shell "run-as $PKG ls files/game/WA.exe" >/dev/null 2>&1; then
     # Into the app's internal storage (files/game), past the shared-storage layer: pushing the
     # folder into Android/data rebooted the emulator twice. A tar goes to /data/local/tmp and
     # the app's own uid (run-as, debuggable APK) unpacks it from a pipe.
