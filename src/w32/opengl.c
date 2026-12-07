@@ -361,9 +361,13 @@ W32(DescribePixelFormat)
 static void test_shot(SDL_Window *win)
 {
     static int every = -1;
-    static uint64_t frames, t0, f0;
+    static uint64_t frames, t0, f0, last;
     uint64_t now = SDL_GetTicks();
     frames++;
+    if (last && now - last >= 1000)                     /* a stall: which call came before it? */
+        port_log("[GL] no frame for %llu ms (at %llu ms)\n", (unsigned long long)(now - last),
+                 (unsigned long long)now);
+    last = now;
     if (!t0) t0 = now;
     if (now - t0 >= 5000) {
         port_log("[GL] %.1f frames/s\n", (double)(frames - f0) * 1000.0 / (double)(now - t0));

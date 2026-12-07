@@ -783,6 +783,36 @@ W32(GetThreadLocale) { RET(0, USER_LCID); }
 W32(ConvertDefaultLocale) { RET(1, ARG(0) ? ARG(0) : USER_LCID); }
 W32(IsValidLocale) { RET(2, 1); }
 
+/* GetLocaleInfoA: the values of the one locale we report (pt-BR, ANSI 1252). The CRT asks
+   for the ANSI code page when text is typed (chat). */
+W32(GetLocaleInfoA)
+{
+    static const struct { uint32_t type; const char *v; } info[] = {
+        { 0x0001, "0416" },  /* LOCALE_ILANGUAGE */
+        { 0x0003, "PTB" },   /* LOCALE_SABBREVLANGNAME */
+        { 0x0007, "BRA" },   /* LOCALE_SABBREVCTRYNAME */
+        { 0x000B, "850" },   /* LOCALE_IDEFAULTCODEPAGE */
+        { 0x000E, "," },     /* LOCALE_SDECIMAL */
+        { 0x000F, "." },     /* LOCALE_STHOUSAND */
+        { 0x0059, "pt" },    /* LOCALE_SISO639LANGNAME */
+        { 0x005A, "BR" },    /* LOCALE_SISO3166CTRYNAME */
+        { 0x1004, "1252" },  /* LOCALE_IDEFAULTANSICODEPAGE */
+    };
+    uint32_t type = ARG(1) & ~0x80000000u, i, n;
+    const char *v = NULL;
+    for (i = 0; i < sizeof(info) / sizeof(info[0]); i++) if (info[i].type == type) v = info[i].v;
+    if (!v) {
+        port_log("[K32] GetLocaleInfoA(%04X, %X): not provided\n", ARG(0), ARG(1));
+        set_last_error(1004);                                   /* ERROR_INVALID_FLAGS */
+        RET(4, 0);
+    }
+    n = (uint32_t)strlen(v) + 1;
+    if (!ARG(3)) RET(4, n);
+    if (ARG(3) < n) { set_last_error(122); RET(4, 0); }        /* ERROR_INSUFFICIENT_BUFFER */
+    memcpy(ARGP(2), v, n);
+    RET(4, n);
+}
+
 /* Code page text: guest bytes are Windows-1252; host and UTF-16 use the same
  * values for 0x00-0x7F and 0xA0-0xFF (the 0x80-0x9F range is left as is). */
 W32(MultiByteToWideChar)
@@ -949,7 +979,7 @@ const W32Export w32_kernel32_exports_core[] = {
     X(FindResourceA, 3), X(LoadResource, 2), X(LockResource, 1), X(SizeofResource, 2),
     X(FreeResource, 1),
     X(GetACP, 0), X(GetOEMCP, 0), X(IsValidCodePage, 1), X(GetCPInfo, 2),
-    X(GetUserDefaultLCID, 0), X(GetSystemDefaultLCID, 0), X(GetThreadLocale, 0),
+    X(GetUserDefaultLCID, 0), X(GetSystemDefaultLCID, 0), X(GetThreadLocale, 0), X(GetLocaleInfoA, 4),
     X(ConvertDefaultLocale, 1), X(IsValidLocale, 2),
     X(MultiByteToWideChar, 6), X(WideCharToMultiByte, 8), X(GetStringTypeW, 4),
     X(GetStringTypeA, 5), X(LCMapStringW, 6), X(LCMapStringA, 6),

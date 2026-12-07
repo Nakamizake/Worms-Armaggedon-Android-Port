@@ -211,10 +211,14 @@ W32(LoadImageA)
 W32(DestroyIcon) { RET(1, 1); }
 
 /* The cursor: shown when the count is >= 0 and one is set (as SDL's own arrow for now). */
+void mouse_mode_update(void);
+int user_cursor_hidden(void) { return !(g_cursor_show >= 0 && g_cursor_cur); }
+
 static void cursor_update(void)
 {
     if (!user_sdl_window()) return;
-    if (g_cursor_show >= 0 && g_cursor_cur) SDL_ShowCursor(); else SDL_HideCursor();
+    if (!user_cursor_hidden()) SDL_ShowCursor(); else SDL_HideCursor();
+    mouse_mode_update();
 }
 
 void user_set_cursor(uint32_t h) { g_cursor_cur = h; cursor_update(); }

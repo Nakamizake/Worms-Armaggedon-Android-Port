@@ -670,18 +670,61 @@ static void sdl_to_screen(float fx, float fy, int32_t *sx, int32_t *sy)
     *sy = oy + (int32_t)(fy * (float)ph / (float)wh);
 }
 
-/* SetCursorPos: the game re-centres the mouse; move the real one too. */
-void user_warp_mouse(int32_t sx, int32_t sy)
+/* Relative mouse: in a match WA hides the cursor, reads GetCursorPos every frame and puts
+ * the cursor back in the middle with SetCursorPos. Warping the real mouse for that loses
+ * to motion events already queued (the game saw huge jumps: a fast mouse stuck in a box).
+ * So while the cursor is hidden and the window has the focus, SDL gives us deltas, the
+ * cursor position is ours alone and SetCursorPos only moves it. */
+static int g_rel;
+static float g_rel_fx, g_rel_fy;
+int user_cursor_hidden(void);
+
+static void warp_real_mouse(int32_t sx, int32_t sy)
 {
     Wnd *w = wnd_get(g_sdl_hwnd);
     int ox, oy, ww, wh;
-    g_mouse_x = sx;
-    g_mouse_y = sy;
     if (!w || !g_sdl_win || !(SDL_GetWindowFlags(g_sdl_win) & SDL_WINDOW_INPUT_FOCUS)) return;
     wnd_client_origin(w, &ox, &oy);
     SDL_GetWindowSize(g_sdl_win, &ww, &wh);
     SDL_WarpMouseInWindow(g_sdl_win, (float)(sx - ox) * (float)ww / (float)g_sdl_w,
                           (float)(sy - oy) * (float)wh / (float)g_sdl_h);
+}
+
+void mouse_mode_update(void)
+{
+    int want = g_sdl_win && user_cursor_hidden() &&
+               (SDL_GetWindowFlags(g_sdl_win) & SDL_WINDOW_INPUT_FOCUS);
+    if (want == g_rel) return;
+    g_rel = want;
+    g_rel_fx = g_rel_fy = 0;
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "1");    /* the desktop's speed and acceleration */
+    SDL_SetWindowRelativeMouseMode(g_sdl_win, want);
+    if (!want) warp_real_mouse(g_mouse_x, g_mouse_y);
+    if (getenv("WA_TRACE_INPUT")) port_log("[USER] relative mouse %s\n", want ? "on" : "off");
+}
+
+static void relative_motion(float dx, float dy)
+{
+    Wnd *w = wnd_get(g_sdl_hwnd);
+    int ox = 0, oy = 0, ww = 1, wh = 1, ix, iy;
+    if (w) wnd_client_origin(w, &ox, &oy);
+    SDL_GetWindowSize(g_sdl_win, &ww, &wh);
+    g_rel_fx += dx * (float)g_sdl_w / (float)(ww > 0 ? ww : 1);
+    g_rel_fy += dy * (float)g_sdl_h / (float)(wh > 0 ? wh : 1);
+    ix = (int)g_rel_fx;
+    iy = (int)g_rel_fy;
+    g_rel_fx -= (float)ix;
+    g_rel_fy -= (float)iy;
+    g_mouse_x = SDL_clamp(g_mouse_x + ix, ox, ox + g_sdl_w - 1);
+    g_mouse_y = SDL_clamp(g_mouse_y + iy, oy, oy + g_sdl_h - 1);
+}
+
+/* SetCursorPos: the game re-centres the mouse. */
+void user_warp_mouse(int32_t sx, int32_t sy)
+{
+    g_mouse_x = sx;
+    g_mouse_y = sy;
+    if (!g_rel) warp_real_mouse(sx, sy);
 }
 
 static uint32_t mouse_keys(void)
@@ -820,13 +863,14 @@ static void handle_event(const SDL_Event *e)
     switch (e->type) {
     case SDL_EVENT_MOUSE_MOTION:
         if (e->motion.windowID != SDL_GetWindowID(g_sdl_win)) break;
-        sdl_to_screen(e->motion.x, e->motion.y, &g_mouse_x, &g_mouse_y);
+        if (g_rel) relative_motion(e->motion.xrel, e->motion.yrel);
+        else sdl_to_screen(e->motion.x, e->motion.y, &g_mouse_x, &g_mouse_y);
         mouse_moved();
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (e->button.button < 1 || e->button.button > 3) break;
-        sdl_to_screen(e->button.x, e->button.y, &g_mouse_x, &g_mouse_y);
+        if (!g_rel) sdl_to_screen(e->button.x, e->button.y, &g_mouse_x, &g_mouse_y);
         mouse_button(e->button.button - 1, e->button.down);
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
@@ -847,8 +891,10 @@ static void handle_event(const SDL_Event *e)
         break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         if (g_sdl_hwnd && wnd_get(g_sdl_hwnd)) set_active(g_sdl_hwnd);
+        mouse_mode_update();
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        mouse_mode_update();
         if (getenv("WA_KEEP_FOCUS")) break;             /* tests: stay active in the background */
         memset(g_key_state, 0, sizeof(g_key_state));
         set_active(0);
