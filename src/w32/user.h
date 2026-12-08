@@ -201,6 +201,9 @@ int user_cursor_hidden(void);
 void user_key(SDL_Scancode sc, int down);                    /* touchpad.c's buttons */
 void user_mouse_button(int b, int down);                     /* 0 left, 1 middle, 2 right */
 int user_box_open(void);
+int user_keyboard_shown(void);           /* the on-screen keyboard (Android) is up */
+void user_keyboard_toggle(void);
+void user_keyboard_hide(void);
 /* aim.c: WA's mouse reader, for touch in a match */
 int aim_ready(void);                    /* hooked, and a match's camera seen */
 int aim_targeting(void);                /* a weapon's cursor is reading the mouse */

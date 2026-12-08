@@ -10,7 +10,9 @@
  *
  * The buttons show while a match is up: WA hides the mouse cursor then and its window is
  * the match size, not the 640x480 frontend. opengl.c draws them over the frame, from an
- * atlas of glyphs drawn here once (no image files).
+ * atlas of glyphs drawn here once (no image files). The frontend has one button of its
+ * own: the on-screen keyboard (typed names, chat, WA's secret codes), in the corner beside
+ * its 640x480 picture.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -23,7 +25,8 @@
 #include "settings.h"
 
 enum { G_LEFT, G_RIGHT, G_UP, G_DOWN, G_FIRE, G_JUMP, G_HIGH, G_WEAPONS, G_MENU, G_NEXT,
-       G_STICK, G_KNOB, G_FUSE, G_D1, G_D2, G_D3, G_D4, G_D5, G_TO_DPAD, G_TO_STICK, G_COUNT };
+       G_STICK, G_KNOB, G_FUSE, G_D1, G_D2, G_D3, G_D4, G_D5, G_TO_DPAD, G_TO_STICK, G_KEYBOARD,
+       G_COUNT };
 
 #define CELL 128                              /* atlas cell, pixels */
 #define ATLAS_COLS 4
@@ -52,8 +55,9 @@ typedef struct {
 
 /* When a button is there (besides no box of WA's being up): always in a match; the fuse
  * button with a weapon that has a fuse, and its five seconds while it is open; the switch
- * between thumbstick and arrows while a worm flies the rope or the jet pack. */
-enum { SHOW_MATCH, SHOW_FUSE, SHOW_DIGIT, SHOW_FLY };
+ * between thumbstick and arrows while a worm flies the rope or the jet pack; the keyboard
+ * in the frontend only. */
+enum { SHOW_MATCH, SHOW_FUSE, SHOW_DIGIT, SHOW_FLY, SHOW_FRONT };
 
 /* WA reads the keys and buttons once a frame: a tap shorter than a frame or two would
  * come and go unseen, so a button stays down at least this long. */
@@ -77,6 +81,7 @@ static Button g_btn[] = {
     { G_D4, A_BR, 5.9f, 4.0f, 0.42f, SDL_SCANCODE_4, 0, SHOW_DIGIT },
     { G_D5, A_BR, 5.0f, 4.0f, 0.42f, SDL_SCANCODE_5, 0, SHOW_DIGIT },
     { G_TO_DPAD, A_BL, 0.75f, 4.1f, 0.42f, SDL_SCANCODE_UNKNOWN, 0, SHOW_FLY },
+    { G_KEYBOARD, A_TR, 1.75f, 0.75f, 0.5f, SDL_SCANCODE_UNKNOWN, 0, SHOW_FRONT },
 };
 #define N_BTN ((int)SDL_arraysize(g_btn))
 static SDL_FingerID g_stick_f;                /* the finger on the arrows (touchpad_finger) */
@@ -101,14 +106,17 @@ static int fuse_weapon(int w) { return w >= 6 && w <= 8; }
 
 static float g_ww, g_wh;                      /* the window, in SDL window units */
 static int g_shown;
+static int g_front;                           /* the 640x480 frontend is up: its keyboard button */
 static int g_weapon;                          /* the weapon in hand (aim_weapon) */
 static int g_box;                             /* a box of WA's is up (TOUCH_BOX_*): the buttons step aside */
 static int g_gw, g_gh;                        /* WA's frame, guest pixels */
 
 static int visible(const Button *b)
 {
+    if (g_front) return b->show == SHOW_FRONT;
     if (g_box || (b->dpad && stick_mode())) return 0;
     switch (b->show) {
+    case SHOW_FRONT: return 0;
     case SHOW_FUSE: return fuse_weapon(g_weapon) && !g_fly;
     case SHOW_DIGIT: return g_fuse_open && fuse_weapon(g_weapon) && !g_fly;
     case SHOW_FLY: return g_fly;
@@ -355,6 +363,12 @@ static int glyph_mark(int g, float x, float y)
         float r = sqrtf(x * x + y * y);
         return (r > 0.44f && r < 0.54f) || r < 0.24f;
     }
+    case G_KEYBOARD:                          /* a keyboard: its outline, two rows of keys, the space bar */
+        if (SDL_fabsf(x) < 0.6f && SDL_fabsf(y) < 0.38f && (SDL_fabsf(x) > 0.52f || SDL_fabsf(y) > 0.3f)) return 1;
+        for (j = 0; j < 2; j++)
+            for (i = -2; i <= 2; i++)
+                if (SDL_fabsf(x - 0.19f * i) < 0.065f && SDL_fabsf(y - (-0.15f + 0.15f * j)) < 0.05f) return 1;
+        return SDL_fabsf(x) < 0.25f && SDL_fabsf(y - 0.16f) < 0.045f;
     case G_NEXT:                              /* two chevrons forward */
         return near_seg(x, y, -0.42f, -0.36f, -0.06f, 0, t) || near_seg(x, y, -0.06f, 0, -0.42f, 0.36f, t) ||
                near_seg(x, y, 0.06f, -0.36f, 0.42f, 0, t) || near_seg(x, y, 0.42f, 0, 0.06f, 0.36f, t);
@@ -420,6 +434,10 @@ static void press(Button *b, int down)
         if (down) g_fuse_open = !g_fuse_open;
         return;
     }
+    if (b->show == SHOW_FRONT) {                        /* the on-screen keyboard, up or down */
+        if (down) user_keyboard_toggle();
+        return;
+    }
     if (b->show == SHOW_FLY) {                          /* thumbstick <-> arrows, kept */
         if (down) {
             uint32_t v;
@@ -460,7 +478,7 @@ static int hit(float x, float y, int dpad_only)
 
 int touchpad_update(float ww, float wh)
 {
-    int cw, ch, shown;
+    int cw, ch, shown, front;
     user_client_size(&cw, &ch);
     shown = user_cursor_hidden() && !(cw == 640 && ch == 480) && cw > 1;
     g_ww = ww;
@@ -469,6 +487,12 @@ int touchpad_update(float ww, float wh)
     g_gh = ch;
     if (!shown && g_shown) touchpad_release_all();
     g_shown = shown;
+    front = !shown && cw == 640 && ch == 480;
+    if (front != g_front) {
+        touchpad_release_all();
+        if (!front) user_keyboard_hide();               /* a match: keys are WA's controls again */
+    }
+    g_front = front;
     g_box = shown ? g_found : 0;
     g_fly = shown && aim_worm_flying();
     g_weapon = shown ? aim_weapon() : 0;
@@ -480,7 +504,7 @@ int touchpad_update(float ww, float wh)
     }
     for (int i = 0; i < N_BTN; i++)
         if (g_btn[i].lifted && SDL_GetTicks() - g_btn[i].t_down >= MIN_HOLD_MS) press(&g_btn[i], 0);
-    return shown;
+    return shown || front;
 }
 
 /* The four arrows are one stick: a finger on them keeps the arrows of its direction from
@@ -538,7 +562,7 @@ static void stick_apply(SDL_FingerID id, int mask)
 int touchpad_finger(int type, SDL_FingerID id, float x, float y)
 {
     int i, j;
-    if (!g_shown) return 0;
+    if (!g_shown && !g_front) return 0;
     if (g_stick_on && id == g_stick_f) {
         if (type == SDL_EVENT_FINGER_MOTION && !g_box) {
             g_knob_x = x;
@@ -550,7 +574,7 @@ int touchpad_finger(int type, SDL_FingerID id, float x, float y)
         }
         return 1;
     }
-    if (type == SDL_EVENT_FINGER_DOWN && !g_stick_on && !g_box) {
+    if (type == SDL_EVENT_FINGER_DOWN && g_shown && !g_stick_on && !g_box) {
         float cx, cy, reach;
         stick_centre(&cx, &cy, &reach);
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= reach * reach) {
@@ -598,8 +622,8 @@ static void glyph_quad(TouchQuad *q, int g, float cx, float cy, float r, float a
 int touchpad_quads(TouchQuad *q, int max)
 {
     int i, n = 0;
-    if (!g_shown) return 0;
-    if (stick_mode() && !g_box && max >= 2) {           /* the thumbstick */
+    if (!g_shown && !g_front) return 0;
+    if (g_shown && stick_mode() && !g_box && max >= 2) {           /* the thumbstick */
         float cx, cy, reach, u = g_wh / 8.0f, br = 1.35f * u, kr = 0.6f * u, kx, ky, dx, dy, d;
         stick_centre(&cx, &cy, &reach);                 /* (it takes touches over all its reach) */
         if (g_stick_on) { cx = g_stick_cx; cy = g_stick_cy; }
@@ -618,6 +642,7 @@ int touchpad_quads(TouchQuad *q, int max)
         if (!visible(&g_btn[i])) continue;
         if (g_btn[i].show == SHOW_FLY) g = g_fly_stick ? G_TO_DPAD : G_TO_STICK;   /* what a tap gives */
         centre(&g_btn[i], &cx, &cy, &r);
+        if (g_btn[i].show == SHOW_FRONT && user_keyboard_shown()) { glyph_quad(&q[n++], g, cx, cy, r, 0.9f); continue; }
         glyph_quad(&q[n++], g, cx, cy, r, g_btn[i].down ? 0.9f : 0.5f);
     }
     return n;

@@ -745,6 +745,44 @@ static uint64_t g_key_up_at;
 
 int user_box_open(void) { return g_rel ? touchpad_box_open() : 0; }
 
+/*
+ * The on-screen keyboard (Android: SDL text input opens it), from the frontend's keyboard
+ * button (touchpad.c): names, chat, WA's secret codes typed in its menus. Its keys arrive
+ * as on a PC: SDL sends a key down and up for each character typed plus the text
+ * (WM_KEYDOWN/WM_KEYUP and WM_CHAR, text_event). No suggestions or autocorrection: those
+ * retype whole words, and a secret code is not a word. Android's back key may hide the
+ * keyboard on its own, so whether it shows is asked each time, not remembered.
+ */
+int user_keyboard_shown(void)
+{
+    return g_sdl_win && SDL_TextInputActive(g_sdl_win) && SDL_ScreenKeyboardShown(g_sdl_win);
+}
+
+void user_keyboard_hide(void)
+{
+#ifndef __ANDROID__
+    return;                                             /* a PC keeps text input on (user_sdl_window) */
+#endif
+    if (g_sdl_win && SDL_TextInputActive(g_sdl_win)) SDL_StopTextInput(g_sdl_win);
+}
+
+void user_keyboard_toggle(void)
+{
+    SDL_PropertiesID props;
+#ifndef __ANDROID__
+    return;
+#endif
+    if (!g_sdl_win) return;
+    if (user_keyboard_shown()) { SDL_StopTextInput(g_sdl_win); return; }
+    user_keyboard_hide();                               /* hidden by the back key: start again */
+    props = SDL_CreateProperties();
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+    SDL_StartTextInputWithProperties(g_sdl_win, props);
+    SDL_DestroyProperties(props);
+}
+
 /* WA's "minimise" on Android (window.c): the window stays up, WA loses the focus as if it
  * had gone to the taskbar and gets it back RESTORE_MS later as if restored from there (WA
  * stops drawing until then). */
@@ -977,7 +1015,7 @@ static void mouse_moved(void)
             (uint32_t)(uint16_t)(g_mouse_x - cx) | ((uint32_t)(uint16_t)(g_mouse_y - cy) << 16));
 }
 
-static void key_event(const SDL_KeyboardEvent *e)
+static void key_post(const SDL_KeyboardEvent *e)
 {
     const KeyMap *k = key_by_sc(e->scancode);
     uint32_t target = g_focus ? g_focus : g_active, lp, msg;
@@ -1009,6 +1047,52 @@ static void key_event(const SDL_KeyboardEvent *e)
     }
     if (!target) return;
     post_to(target, msg, vk, lp);
+}
+
+/*
+ * The on-screen keyboard (Android) sends each typed character's key down and up at the same
+ * moment, before its text: a reader of the key's state (GetAsyncKeyState, once a frame) would
+ * never see it down, and Windows would give WM_CHAR between the two. Such an up (under 5 ms
+ * after its down) is held back KEY_HOLD_MS, as a finger on a real key would hold it; the same
+ * key pressed again first lets it go.
+ */
+#define KEY_HOLD_MS 80
+static struct { SDL_KeyboardEvent e; uint64_t at; } g_kup[8];
+static int g_kup_n;
+static uint64_t g_kdown_at[SDL_SCANCODE_COUNT];
+
+static void key_event(const SDL_KeyboardEvent *e)
+{
+    uint64_t now = SDL_GetTicks();
+    int i;
+    if ((unsigned)e->scancode >= SDL_SCANCODE_COUNT) { key_post(e); return; }
+    for (i = 0; i < g_kup_n; i++)
+        if (g_kup[i].e.scancode == e->scancode) {
+            SDL_KeyboardEvent up = g_kup[i].e;
+            memmove(&g_kup[i], &g_kup[i + 1], (size_t)(g_kup_n - i - 1) * sizeof(g_kup[0]));
+            g_kup_n--;
+            key_post(&up);
+            break;
+        }
+    if (e->down) g_kdown_at[e->scancode] = now;
+    else if (now - g_kdown_at[e->scancode] < 5 && g_kup_n < (int)SDL_arraysize(g_kup)) {
+        g_kup[g_kup_n].e = *e;
+        g_kup[g_kup_n++].at = now + KEY_HOLD_MS;
+        return;
+    }
+    key_post(e);
+}
+
+/* The held-back ups that are due; ms to the next one. */
+static uint32_t key_up_tick(uint64_t now)
+{
+    while (g_kup_n && now >= g_kup[0].at) {
+        SDL_KeyboardEvent up = g_kup[0].e;
+        memmove(&g_kup[0], &g_kup[1], (size_t)(g_kup_n - 1) * sizeof(g_kup[0]));
+        g_kup_n--;
+        key_post(&up);
+    }
+    return g_kup_n ? (uint32_t)(g_kup[0].at - now) : 0xFFFFFFFFu;
 }
 
 /* UTF-8 text -> WM_CHAR in code page 1252 (Latin-1 part). */
@@ -1331,6 +1415,7 @@ static uint32_t touch_tick(void)
         if (now >= g_pq_at) panel_step();
         if (g_pq_n) next = (uint32_t)(g_pq_at > now ? g_pq_at - now : 0);
     }
+    next = SDL_min(next, key_up_tick(now));
     if (g_restore_h) {
         if (now >= g_restore_at) {
             uint32_t h = g_restore_h;

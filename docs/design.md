@@ -360,8 +360,8 @@ SDLActivity Java classes.
 - Screen: in GLES mode WA draws into a frame buffer of its window's size, and SwapBuffers
   scales it to the real surface, fitted and centred with black bars (`user_view_rect` in
   `message.c`); mouse and touch points are mapped back through the same rectangle (desktop:
-  unchanged, the window is the guest's size). SDL text input is not started on Android (it
-  opens the on-screen keyboard; phase 7).
+  unchanged, the window is the guest's size). SDL text input is not started on Android at
+  first (it opens the on-screen keyboard; the frontend's keyboard button does, phase 7).
 - Emulator result (x86_64, Android 14, software GPU): boot, intro, title screen and main menu
   (a tap is a click), ~66 frames/s. Not yet: sound, a match, the phone (arm64), the gate.
 - Private full APK (owner's tests only, never published): `WA_BUNDLE_GAME=1 tools/apk.sh`
@@ -460,6 +460,14 @@ SDLActivity Java classes.
   still goes at once, which is WA's closing animation), and when a shown box is lost the
   frame's grey borders are logged to `port_log.txt` in the app's data folder (`[BOX] lost`,
   300 lines at most) so a phone's log tells why.
+- On-screen keyboard: the frontend (640x480) has one button, a keyboard in the black bar at
+  the top right (1.75 U in: Android's navigation bar shows up at the edge while a keyboard is
+  up, with its own keyboard icon), that opens and closes Android's keyboard (SDL text input,
+  no autocorrection asked) for names, chat and WA's secret codes. The keyboard is closed
+  when a match starts. The soft keyboard sends each character's key down and up at once:
+  `message.c` holds such an up back 80 ms (`key_up_tick`), as a real key would be held.
+  Emulator: "boggysentme" typed on the main menu with the keyboard made WA play its sound;
+  a word that is no code did not.
 - Training (phone test): "the mission found is not the mission defined - -1". WA's mission
   files (`DATA/Mission/*.wam`) indent their keys with tabs, and our GetPrivateProfileString
   only skipped spaces, so no key matched. Like Windows, blanks around the key, the `=` and the
