@@ -21,7 +21,8 @@
 #include "user.h"
 #include "touchpad.h"
 
-enum { G_LEFT, G_RIGHT, G_UP, G_DOWN, G_FIRE, G_JUMP, G_HIGH, G_WEAPONS, G_MENU, G_NEXT, G_COUNT };
+enum { G_LEFT, G_RIGHT, G_UP, G_DOWN, G_FIRE, G_JUMP, G_HIGH, G_WEAPONS, G_MENU, G_NEXT,
+       G_STICK, G_KNOB, G_COUNT };
 
 #define CELL 128                              /* atlas cell, pixels */
 #define ATLAS_COLS 4
@@ -66,13 +67,19 @@ static Button g_btn[] = {
 #define N_BTN ((int)SDL_arraysize(g_btn))
 static SDL_FingerID g_stick_f;                /* the finger on the arrows (touchpad_finger) */
 static int g_stick_on;
+static float g_stick_cx, g_stick_cy;          /* the middle its directions count from */
+static float g_knob_x, g_knob_y;              /* the finger, for the drawn stick */
+/* A worm on the ninja rope or the jet pack (aim.c): the arrows are drawn as a thumbstick
+ * instead, a ring with a knob under the thumb, and its middle is where the thumb lands. The
+ * keys are the same (the 8 directions below); rope and jet pack are steered with them. */
+static int g_fly;
 
 static float g_ww, g_wh;                      /* the window, in SDL window units */
 static int g_shown;
 static int g_box;                             /* a box of WA's is up (TOUCH_BOX_*): the buttons step aside */
 static int g_gw, g_gh;                        /* WA's frame, guest pixels */
 
-static int visible(const Button *b) { (void)b; return !g_box; }
+static int visible(const Button *b) { return !g_box && !(g_fly && b->dpad); }
 
 /* WA's small boxes in a match, enlarged: the weapon panel (bottom-right corner of the frame)
  * and the match menu (Esc: at the left, with an "are you sure?" box below it at times).
@@ -94,6 +101,8 @@ static int g_bsub[4], g_bsub_on;              /* the menu's "are you sure?" box,
 #define BOX_STILL 3
 #define BOX_SLACK 4                           /* pixels an edge may move and still be "still" */
 static int g_cand_kind, g_cand[4], g_cand_n;  /* what the last frames showed, for how many */
+static int g_seen_n, g_unseen_n;              /* frames in a row with a box (still or not), without */
+static int g_dim;                             /* the game drawn dimmed: a box up or on its way */
 static int g_sub_cand[4], g_sub_n;
 
 static int rect_near(const int *a, const int *b, int slack)
@@ -108,6 +117,11 @@ void touchpad_box_set(int kind, const int *rect, const int *sub)
 {
     int same = kind && kind == g_cand_kind && rect_near(rect, g_cand, BOX_SLACK);
     g_cand_n = same ? g_cand_n + 1 : (kind ? 1 : 0);
+    g_seen_n = kind ? g_seen_n + 1 : 0;
+    g_unseen_n = kind ? 0 : g_unseen_n + 1;
+    /* Dimmed from a box's second frame on, and for 3 frames after the last (one frame of its
+     * animation may go unseen). */
+    g_dim = g_seen_n >= 2 || (g_dim && g_unseen_n < 3);
     g_cand_kind = kind;
     if (kind) memcpy(g_cand, rect, sizeof(g_cand));
     if (!kind || (g_cand_n < BOX_STILL && !(g_found == kind && rect_near(rect, g_brect, BOX_SLACK)))) {
@@ -212,6 +226,7 @@ int touchpad_box_sub(int *rect)
 
 int touchpad_box_open(void) { return g_box; }
 int touchpad_box_seen(void) { return g_cand_kind; }
+int touchpad_box_dim(void) { return g_shown && (g_box || g_dim); }
 int touchpad_shown(void) { return g_shown; }
 
 /* ------------------------------------------------------------------ */
@@ -264,6 +279,13 @@ static int glyph_mark(int g, float x, float y)
     case G_MENU:                              /* three bars */
         return near_seg(x, y, -0.38f, -0.3f, 0.38f, -0.3f, t) || near_seg(x, y, -0.38f, 0, 0.38f, 0, t) ||
                near_seg(x, y, -0.38f, 0.3f, 0.38f, 0.3f, t);
+    case G_STICK:                             /* four small arrowheads inside the ring */
+        return in_tri(x, y, 0, -0.78f, -0.1f, -0.62f, 0.1f, -0.62f) ||
+               in_tri(x, y, 0, 0.78f, -0.1f, 0.62f, 0.1f, 0.62f) ||
+               in_tri(x, y, -0.78f, 0, -0.62f, -0.1f, -0.62f, 0.1f) ||
+               in_tri(x, y, 0.78f, 0, 0.62f, -0.1f, 0.62f, 0.1f);
+    case G_KNOB:                              /* a light disc */
+        return x * x + y * y < 0.6f * 0.6f;
     case G_NEXT:                              /* two chevrons forward */
         return near_seg(x, y, -0.42f, -0.36f, -0.06f, 0, t) || near_seg(x, y, -0.06f, 0, -0.42f, 0.36f, t) ||
                near_seg(x, y, 0.06f, -0.36f, 0.42f, 0, t) || near_seg(x, y, 0.42f, 0, 0.06f, 0.36f, t);
@@ -363,6 +385,7 @@ int touchpad_update(float ww, float wh)
     if (!shown && g_shown) touchpad_release_all();
     g_shown = shown;
     g_box = shown ? g_found : 0;
+    g_fly = shown && aim_worm_flying();
     for (int i = 0; i < N_BTN; i++)
         if (g_btn[i].lifted && SDL_GetTicks() - g_btn[i].t_down >= MIN_HOLD_MS) press(&g_btn[i], 0);
     return shown;
@@ -393,6 +416,7 @@ static int stick_dir(float x, float y)
     float cx, cy, reach, a, dx, dy;
     int i;
     stick_centre(&cx, &cy, &reach);
+    if (g_stick_on) { cx = g_stick_cx; cy = g_stick_cy; }
     dx = x - cx;
     dy = y - cy;
     if (sqrtf(dx * dx + dy * dy) < STICK_DEAD * g_wh / 8.0f) return 0;
@@ -425,6 +449,8 @@ int touchpad_finger(int type, SDL_FingerID id, float x, float y)
     if (!g_shown) return 0;
     if (g_stick_on && id == g_stick_f) {
         if (type == SDL_EVENT_FINGER_MOTION && !g_box) {
+            g_knob_x = x;
+            g_knob_y = y;
             stick_apply(id, stick_dir(x, y));
         } else if (type != SDL_EVENT_FINGER_MOTION) {
             stick_apply(id, 0);
@@ -438,6 +464,10 @@ int touchpad_finger(int type, SDL_FingerID id, float x, float y)
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= reach * reach) {
             g_stick_on = 1;
             g_stick_f = id;
+            g_stick_cx = g_fly ? x : cx;              /* the thumbstick: where the thumb lands */
+            g_stick_cy = g_fly ? y : cy;
+            g_knob_x = x;
+            g_knob_y = y;
             stick_apply(id, stick_dir(x, y));
             return 1;
         }
@@ -460,25 +490,42 @@ int touchpad_finger(int type, SDL_FingerID id, float x, float y)
     return 1;
 }
 
+static void glyph_quad(TouchQuad *q, int g, float cx, float cy, float r, float alpha)
+{
+    q->x = cx - r;
+    q->y = cy - r;
+    q->w = q->h = 2 * r;
+    q->u0 = (float)((g % ATLAS_COLS) * CELL) / ATLAS_W;
+    q->v0 = (float)((g / ATLAS_COLS) * CELL) / ATLAS_H;
+    q->u1 = q->u0 + (float)CELL / ATLAS_W;
+    q->v1 = q->v0 + (float)CELL / ATLAS_H;
+    q->alpha = alpha;
+    q->solid = 0;
+}
+
 int touchpad_quads(TouchQuad *q, int max)
 {
     int i, n = 0;
     if (!g_shown) return 0;
+    if (g_fly && !g_box && max >= 2) {                  /* the thumbstick */
+        float cx, cy, reach, u = g_wh / 8.0f, br = 1.35f * u, kr = 0.6f * u, kx, ky, dx, dy, d;
+        stick_centre(&cx, &cy, &reach);                 /* (it takes touches over all its reach) */
+        if (g_stick_on) { cx = g_stick_cx; cy = g_stick_cy; }
+        kx = g_stick_on ? g_knob_x : cx;
+        ky = g_stick_on ? g_knob_y : cy;
+        dx = kx - cx;
+        dy = ky - cy;
+        d = sqrtf(dx * dx + dy * dy);
+        if (d > br - kr * 0.5f) { kx = cx + dx * (br - kr * 0.5f) / d; ky = cy + dy * (br - kr * 0.5f) / d; }
+        glyph_quad(&q[n++], G_STICK, cx, cy, br, g_stick_on ? 0.7f : 0.5f);
+        glyph_quad(&q[n++], G_KNOB, kx, ky, kr, g_stick_on ? 0.95f : 0.6f);
+    }
     for (i = 0; i < N_BTN && n < max; i++) {
         float cx, cy, r;
         int g = g_btn[i].glyph;
         if (!visible(&g_btn[i])) continue;
         centre(&g_btn[i], &cx, &cy, &r);
-        q[n].x = cx - r;
-        q[n].y = cy - r;
-        q[n].w = q[n].h = 2 * r;
-        q[n].u0 = (float)((g % ATLAS_COLS) * CELL) / ATLAS_W;
-        q[n].v0 = (float)((g / ATLAS_COLS) * CELL) / ATLAS_H;
-        q[n].u1 = q[n].u0 + (float)CELL / ATLAS_W;
-        q[n].v1 = q[n].v0 + (float)CELL / ATLAS_H;
-        q[n].alpha = g_btn[i].down ? 0.9f : 0.5f;
-        q[n].solid = 0;
-        n++;
+        glyph_quad(&q[n++], g, cx, cy, r, g_btn[i].down ? 0.9f : 0.5f);
     }
     return n;
 }

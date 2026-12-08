@@ -153,6 +153,9 @@ static uint32_t g_class_cap[MAX_CLASSES];
 static uint32_t g_class_free[MAX_CLASSES];
 static int g_nclasses;
 static uint32_t g_chunk_cur, g_chunk_end;
+#define MAX_CHUNKS 4096
+static uint32_t g_chunks[MAX_CHUNKS];   /* every chunk carved from, for guest_heap_dump */
+static int g_nchunks;
 
 static void heap_init_classes(void)
 {
@@ -187,6 +190,7 @@ static uint32_t carve(uint32_t total)
     if (!g_chunk_cur || start + total > g_chunk_end) {
         uint32_t c = guest_vm_alloc(0, CHUNK_SIZE, GMEM_RESERVE | GMEM_COMMIT);
         if (!c) return 0;
+        if (g_nchunks < MAX_CHUNKS) g_chunks[g_nchunks++] = c;
         g_chunk_cur = c;
         g_chunk_end = c + CHUNK_SIZE;
         start = c + 8;
@@ -224,6 +228,50 @@ uint32_t guest_malloc(uint32_t size, int zero)
     SDL_UnlockMutex(g_heap_lock);
     if (zero) memset(G2H(user), 0, size);
     return user;
+}
+
+/* Tests (WA_MEMSNAP, opengl.c): WA.exe's image and the heap's chunks (not the large blocks)
+ * to a file, each as base, length, bytes (little-endian 32-bit words). */
+int guest_heap_dump(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    uint32_t img, len;
+    int i;
+    if (!f) return 0;
+    img = guest_vm_region(0x400000u, &len);
+    if (img && (MEM32(img) & 0xFFFFu) == 0x5A4Du) len = MEM32(img + MEM32(img + 0x3C) + 0x50);   /* SizeOfImage */
+    if (img && len) {
+        fwrite(&img, 4, 1, f);
+        fwrite(&len, 4, 1, f);
+        fwrite(G2H(img), 1, len, f);
+    }
+    if (g_heap_lock) SDL_LockMutex(g_heap_lock);
+    for (i = 0; i < g_nchunks; i++) {
+        uint32_t b = g_chunks[i], n = CHUNK_SIZE;
+        fwrite(&b, 4, 1, f);
+        fwrite(&n, 4, 1, f);
+        fwrite(G2H(b), 1, n, f);
+    }
+    if (g_heap_lock) SDL_UnlockMutex(g_heap_lock);
+    fclose(f);
+    return 1;
+}
+
+/* The live heap blocks of `size` bytes whose first word is `first` (a C++ class's vtable),
+ * up to max of them into out; how many. Large blocks are not looked at. */
+int guest_heap_find(uint32_t first, uint32_t size, uint32_t *out, int max)
+{
+    int i, n = 0, cls;
+    if (!g_heap_lock || (cls = class_of(size)) < 0) return 0;
+    SDL_LockMutex(g_heap_lock);
+    for (i = 0; i < g_nchunks && n < max; i++) {
+        const uint32_t *w = (const uint32_t *)G2H(g_chunks[i]);
+        uint32_t k, tag = HEAP_MAGIC | (uint32_t)cls;
+        for (k = 4; k < CHUNK_SIZE / 4 && n < max; k += 4)         /* user pointers: 16-aligned */
+            if (w[k] == first && w[k - 1] == tag && w[k - 2] == size) out[n++] = g_chunks[i] + k * 4;
+    }
+    SDL_UnlockMutex(g_heap_lock);
+    return n;
 }
 
 int guest_is_heap_block(uint32_t va)

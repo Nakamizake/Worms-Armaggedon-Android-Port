@@ -44,6 +44,7 @@ void guest_free(uint32_t va);
 uint32_t guest_realloc(uint32_t va, uint32_t size, int zero, int in_place_only);
 uint32_t guest_msize(uint32_t va);
 int guest_is_heap_block(uint32_t va);
+int guest_heap_find(uint32_t first, uint32_t size, uint32_t *out, int max);
 /* Small permanent guest allocations for the runtime itself (strings, structs). */
 uint32_t guest_static_alloc(uint32_t size);
 uint32_t guest_strdup(const char *s);

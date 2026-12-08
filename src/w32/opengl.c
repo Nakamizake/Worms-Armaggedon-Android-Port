@@ -1237,6 +1237,18 @@ static int g_box_cap;
 static int g_box_ox, g_box_oy;          /* the part shown, in the buffer (GL rows, bottom-up) */
 #define BOX_READ(x, y, w, h) \
     p_glReadPixels((x) + g_box_ox, (y) + g_box_oy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf)
+#define BOX_LINE_PCT 85                 /* a border line: this share of it grey at least */
+
+static int box_buf_need(size_t bytes)
+{
+    if (bytes > (size_t)g_box_cap) {
+        uint8_t *nb = (uint8_t *)realloc(g_box_buf, bytes);
+        if (!nb) return 0;
+        g_box_buf = nb;
+        g_box_cap = (int)bytes;
+    }
+    return 1;
+}
 
 /* In a strip of BOX_STRIP columns (g_box_buf, rows bottom-up), from column x0 towards x0 +
  * dir: the first long grey vertical line with black on its inner side (dir: towards the
@@ -1264,44 +1276,110 @@ static int strip_line(int h, int x0, int dir, int min_len, int max_gap, int *top
     return -1;
 }
 
-/* Along row y of the frame, from x in direction dir while grey (short gaps allowed):
- * where the line ends. */
-static int row_end(int w, int h, int y, int x, int dir)
+/* Grey share (percent) of a straight line of the frame, (x0, y0) to (x1, y1). */
+static int line_grey(int h, int x0, int y0, int x1, int y1)
 {
-    int last = x;
-    BOX_READ(0, h - 1 - y, w, 1);
-    for (; x >= 0 && x < w && SDL_abs(last - x) <= 40; x += dir)
-        if (box_grey(g_box_buf + (size_t)x * 4)) last = x;
-    return last;
+    int n, i, g = 0;
+    if (y0 == y1) {
+        n = x1 - x0 + 1;
+        if (n <= 0 || !box_buf_need((size_t)n * 4)) return 0;
+        BOX_READ(x0, h - 1 - y0, n, 1);
+    } else {
+        n = y1 - y0 + 1;
+        if (n <= 0 || !box_buf_need((size_t)n * 4)) return 0;
+        BOX_READ(x0, h - 1 - y1, 1, n);
+    }
+    for (i = 0; i < n; i++) g += box_grey(g_box_buf + (size_t)i * 4);
+    return g * 100 / n;
 }
 
+/* The box found in the last frames is still there, all four borders in place. Checked
+ * first: a box that keeps still is kept whatever moves beside it. */
+static int box_still_there(int w, int h, const int *r)
+{
+    if (r[0] < 0 || r[1] < 0 || r[2] >= w || r[3] >= h || r[2] - r[0] < 16 || r[3] - r[1] < 16) return 0;
+    return line_grey(h, r[0], r[1], r[2], r[1]) >= BOX_LINE_PCT &&
+           line_grey(h, r[0], r[3], r[2], r[3]) >= BOX_LINE_PCT &&
+           line_grey(h, r[0], r[1], r[0], r[3]) >= BOX_LINE_PCT &&
+           line_grey(h, r[2], r[1], r[2], r[3]) >= BOX_LINE_PCT;
+}
+
+/* A box roughly found by one side (the right one, r[2], if dir < 0; else the left one,
+ * r[0]) and that side's grey run r[1]..r[3]: its top and bottom are the first and last rows
+ * whose grey line runs from that side for min_w pixels at least (gaps of 16), and its far
+ * side the farthest column, within the longest of those lines (WA's cursor may cut one),
+ * grey almost all the way down.
+ * Grey things of the game beside the box (labels, girders, the wind bar) then neither
+ * stretch nor shrink it from one frame to the next. */
+static int box_refine(int w, int h, int *r, int dir, int min_w)
+{
+    int xk = dir < 0 ? r[2] : r[0], xf, x0, rw, rh, x, y, top = -1, bot = -1, run_far = xk, edge = -1;
+    (void)h;
+    xf = dir < 0 ? SDL_max(0, xk - 420) : SDL_min(w - 1, xk + 420);
+    x0 = SDL_min(xk, xf);
+    rw = SDL_abs(xf - xk) + 1;
+    rh = r[3] - r[1] + 1;
+    if (rw < min_w || rh < 16 || !box_buf_need((size_t)rw * (size_t)rh * 4)) return 0;
+    BOX_READ(x0, h - 1 - r[3], rw, rh);                       /* buffer row 0 = frame row r[3] */
+#define BOX_PX(fx, fy) (g_box_buf + ((size_t)(r[3] - (fy)) * (size_t)rw + (size_t)((fx) - x0)) * 4)
+    for (y = r[1]; y <= r[3]; y++) {
+        int last = xk, gap = 0;
+        for (x = xk; x != xf + dir; x += dir) {
+            if (box_grey(BOX_PX(x, y))) { last = x; gap = 0; }
+            else if (++gap > 16) break;            /* WA's cursor on the line */
+        }
+        if (SDL_abs(last - xk) + 1 >= min_w) {
+            if (top < 0) top = y;
+            if (SDL_abs(last - xk) > SDL_abs(run_far - xk)) run_far = last;
+            bot = y;
+        }
+    }
+    if (top < 0 || bot - top < 16) return 0;
+    for (x = run_far; x != xk; x -= dir) {                    /* from the far end inwards */
+        int g = 0;
+        for (y = top; y <= bot; y++) g += box_grey(BOX_PX(x, y));
+        if (g * 100 >= BOX_LINE_PCT * (bot - top + 1)) { edge = x; break; }
+    }
+#undef BOX_PX
+    if (edge < 0 || SDL_abs(edge - xk) + 1 < min_w) return 0;
+    r[1] = top;
+    r[3] = bot;
+    if (dir < 0) r[0] = edge; else r[2] = edge;
+    return 1;
+}
+
+/* The panel: from 40 lines (one row of weapons, as in the training) up. */
 static int find_panel(int w, int h, int *r)
 {
-    int x, top, len, y;
+    int x, top, len;
     BOX_READ(w - BOX_STRIP, 0, BOX_STRIP, h);
-    x = strip_line(h, BOX_STRIP - 1, -1, 120, 40, &top, &len);
+    x = strip_line(h, BOX_STRIP - 1, -1, 40, 40, &top, &len);
     if (x < 0) return 0;
     r[1] = top;
     r[2] = w - BOX_STRIP + x;
     r[3] = top + len - 1;
     r[0] = r[2];
-    for (y = 0; y < 2; y++) r[0] = SDL_min(r[0], row_end(w, h, r[1 + 2 * y], r[2], -1));
-    return r[2] - r[0] >= 80;
+    return box_refine(w, h, r, -1, 80);
 }
 
-static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
+static int find_menu(int w, int h, int *r)
 {
-    int x, top, len, y, xc, t = -1, b = -1;
+    int x, top, len;
     BOX_READ(0, 0, BOX_STRIP, h);
     x = strip_line(h, 0, 1, 40, 24, &top, &len);
     if (x < 0) return 0;
     r[0] = x;
     r[1] = top;
     r[3] = top + len - 1;
-    r[2] = SDL_max(row_end(w, h, r[1], x, 1), row_end(w, h, r[3], x, 1));
-    if (r[2] - r[0] < 120) return 0;
-    /* The "are you sure?" box: its top, middle and bottom lines cross the menu's middle
-     * column just below it; its sides from its top line. */
+    r[2] = x;
+    return box_refine(w, h, r, 1, 120);
+}
+
+/* The menu's "are you sure?" box: its top, middle and bottom lines cross the menu's middle
+ * column just below it; its sides from its top line. */
+static void find_menu_sub(int w, int h, const int *r, int *sub, int *sub_on)
+{
+    int y, xc, t = -1, b = -1;
     *sub_on = 0;
     xc = (r[0] + r[2]) / 2;
     BOX_READ(xc, 0, 1, h);
@@ -1315,25 +1393,21 @@ static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
         sub[0] = x0; sub[1] = t; sub[2] = x1; sub[3] = b;
         *sub_on = x1 - x0 >= 40;
     }
-    return 1;
 }
 
 static void gles_find_box(void)
 {
-    int x, y, w, h, r[4], sub[4], sub_on = 0, kind = 0, need, zoomed = gles_crop(&x, &y, &w, &h);
+    int x, y, w, h, r[4], sub[4], sub_on = 0, kind = 0, zoomed = gles_crop(&x, &y, &w, &h), prev;
     g_box_ox = x;
     g_box_oy = g_fbo_h - y - h;
-    need = SDL_max(BOX_STRIP * h, w) * 4;
     if (w <= 2 * BOX_STRIP || h <= 0 || !touchpad_shown()) { touchpad_box_set(0, NULL, NULL); return; }
-    if (need > g_box_cap) {
-        uint8_t *nb = (uint8_t *)realloc(g_box_buf, (size_t)need);
-        if (!nb) { touchpad_box_set(0, NULL, NULL); return; }
-        g_box_buf = nb;
-        g_box_cap = need;
-    }
+    if (!box_buf_need((size_t)SDL_max(BOX_STRIP * h, w) * 4)) { touchpad_box_set(0, NULL, NULL); return; }
     p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
-    else if (find_menu(w, h, r, sub, &sub_on)) kind = TOUCH_BOX_MENU;
+    prev = zoomed ? 0 : touchpad_box_rect(r);
+    if (prev && box_still_there(w, h, r)) kind = prev;
+    else if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
+    else if (find_menu(w, h, r)) kind = TOUCH_BOX_MENU;
+    if (kind == TOUCH_BOX_MENU) find_menu_sub(w, h, r, sub, &sub_on);
     if (kind && zoomed) {               /* a box comes up in the full view (message.c) */
         user_zoom_box();
         kind = 0;
@@ -1372,13 +1446,14 @@ static void gles_draw_pad(int ww, int wh)
     touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
     n = touchpad_quads(tq, 16);
     np = touchpad_box_quads(pq, 3);             /* gles_find_box ran on this frame */
-    if ((n <= 0 && np <= 0) || ww <= 0 || wh <= 0) return;
+    if ((n <= 0 && np <= 0 && !touchpad_box_dim()) || ww <= 0 || wh <= 0) return;
     p_glEnable(GL_BLEND);
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
     p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
-    if (np > 0) {
+    if (np > 0 || touchpad_box_dim()) {
         /* WA's box, large: the game dimmed behind it, its pixels kept sharp; solid quads
-         * darken (a line that takes no taps). */
+         * darken (a line that takes no taps). While WA slides a box in or out, the dimmed
+         * game alone. */
         TouchQuad dim = { 0, 0, (float)ww, (float)wh, 0, 0, 1, 1, 0.6f, 1 };
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         for (i = -1; i < np; i++) {
@@ -1413,6 +1488,30 @@ done:
     p_glBindTexture(GL_TEXTURE_2D, g_fbo_tex);        /* g_real[0] */
 }
 
+/* Tests: WA_MEMSNAP=1 and a file <data>/snap_req holding a tag: the next frame writes WA's
+ * memory to <data>/snap_<tag>.bin (guest_heap_dump) and removes the request. */
+int guest_heap_dump(const char *path);
+static void test_memsnap(void)
+{
+    static int on = -1, frame;
+    char req[1200], out[1300], tag[32] = { 0 };
+    FILE *f;
+    size_t n;
+    if (on < 0) on = getenv("WA_MEMSNAP") != NULL;
+    if (!on || ++frame % 10) return;
+    snprintf(req, sizeof(req), "%s/snap_req", g_host_data_dir);
+    if (!(f = fopen(req, "rb"))) return;
+    n = fread(tag, 1, sizeof(tag) - 1, f);
+    fclose(f);
+    remove(req);
+    while (n && (tag[n - 1] == '\n' || tag[n - 1] == '\r' || tag[n - 1] == ' ')) tag[--n] = 0;
+    for (size_t i = 0; i < n; i++)  /* a file name, never a path */
+        if (!((tag[i] >= '0' && tag[i] <= '9') || ((tag[i] | 32) >= 'a' && (tag[i] | 32) <= 'z')
+              || tag[i] == '-')) tag[i] = '_';
+    snprintf(out, sizeof(out), "%s/snap_%s.bin", g_host_data_dir, n ? tag : "x");
+    port_log("[SNAP] %s: %d\n", out, guest_heap_dump(out));
+}
+
 /* GLES mode: WA's frame (in g_fbo) onto the window, fitted, black bars. */
 static void gles_present(SDL_Window *win)
 {
@@ -1422,6 +1521,7 @@ static void gles_present(SDL_Window *win)
     int pw, ph, ww, wh, cx, cy, cw, ch;
     if (!g_fbo) return;
     gles_init_programs();
+    test_memsnap();
     gles_find_box();                            /* WA's buffer is still the bound one */
     SDL_GetWindowSizeInPixels(win, &pw, &ph);
     SDL_GetWindowSize(win, &ww, &wh);

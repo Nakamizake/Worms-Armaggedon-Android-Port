@@ -758,14 +758,17 @@ static int private_get(const char *text, const char *sec, const char *key, char 
     while (p && *p) {
         const char *e = strpbrk(p, "\r\n"), *t = p;
         size_t L = e ? (size_t)(e - p) : strlen(p);
-        while (*t == ' ' && t < p + L) t++;
+        while ((*t == ' ' || *t == '\t') && t < p + L) t++;
         if (*t == '[') in = !SDL_strncasecmp(t + 1, sec, sl) && t[1 + sl] == ']';
-        else if (in && !SDL_strncasecmp(t, key, kl) && (t[kl] == '=' || t[kl] == ' ')) {
-            const char *v = memchr(t, '=', L - (size_t)(t - p));
+        else if (in && (size_t)(t - p) + kl <= L && !SDL_strncasecmp(t, key, kl)) {
+            /* Like Windows: blanks around the key and the value are trimmed
+             * (WA's mission .wam files indent keys with tabs). */
+            const char *v = t + kl;
             size_t vl;
-            if (v) {
+            while (v < p + L && (*v == ' ' || *v == '\t')) v++;
+            if (v < p + L && *v == '=') {
                 v++;
-                while (*v == ' ') v++;
+                while (v < p + L && (*v == ' ' || *v == '\t')) v++;
                 vl = L - (size_t)(v - p);
                 while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
                 if (vl >= n) vl = n - 1;

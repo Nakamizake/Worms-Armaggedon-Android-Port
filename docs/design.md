@@ -425,6 +425,28 @@ SDLActivity Java classes.
   for 3 frames (edges within 4 px: WA's arrow may sit on the border), so the large copy shows
   once WA's box is up and goes at the first frame of its closing. `WA_TRACE_BOX=1` logs what
   each frame shows.
+- Box flicker (phone test, 2026-12-08): the panel and the menu blinked now and then, even held
+  still. A frame where the search missed, or measured the box a few pixels off (WA's arrow on a
+  border line), restarted the 3-frame wait, so the copy went for 3-4 frames. Now a box already
+  shown is first checked where it was (`box_still_there`: all four borders at least 85% grey),
+  and only a box that is gone is searched again. The search measures the box strictly
+  (`box_refine`: the longest grey run along the top line, gaps up to 16 px bridged for the
+  arrow, then the far edge as the first column grey from top to bottom), so the same box gives
+  the same rectangle every frame. The dimmed game behind it also has a short memory: it stays
+  through up to 2 frames without a box, so a miss no longer flashes the match.
+- Analog stick for the ninja rope and the jet pack (`touchpad.c`): while a worm hangs on the
+  rope or flies the jet pack, the d-pad gives way to a stick, a ring with a knob. Its middle is
+  where the finger lands and the knob follows the finger; it presses the same arrows as the
+  d-pad (8 directions: WA reads keys, not an analog value), but a thumb can slide around it
+  without looking. `aim.c` (`aim_worm_flying`) finds the worms in the guest heap every 2 s
+  (`guest_heap_find`: blocks of 0x41C bytes starting with the worm vtable 0x6644C8) and reads
+  their state word (+0x44): 0x7B on the rope, 0x78 with the jet pack (found by diffing heap
+  dumps, `WA_MEMSNAP`: with it set, a file `snap_req` holding a tag in the app's data folder
+  makes the next frame write `snap_<tag>.bin`, the image and every heap chunk).
+- Training (phone test): "the mission found is not the mission defined - -1". WA's mission
+  files (`DATA/Mission/*.wam`) indent their keys with tabs, and our GetPrivateProfileString
+  only skipped spaces, so no key matched. Like Windows, blanks around the key, the `=` and the
+  value are now trimmed. The training's one-row weapon panel is found like the full one.
 - Weapon panel: in a match WA takes the mouse from WM_MOUSEMOVE and puts it back in the middle
   with SetCursorPos; its panel cursor adds up the moves and stops at the panel's edges. A move
   WA sees whole goes at most half the window from the middle, so longer ones go in pieces.

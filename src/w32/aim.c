@@ -107,6 +107,45 @@ static void hk_mouse_get(void)
     RET(3, ~b);
 }
 
+/* The worms of a match (WA 3.8.1's worm task: its own heap block of WORM_SIZE bytes, WORM_VT
+ * first), found by a scan of the heap now and then (aim_worm_flying). A worm's state, +0x44:
+ * 0x65 waiting, 0x67 its turn, 0x78 on the jet pack, 0x7B on the ninja rope (read from
+ * memory snapshots of those moments). Only read, never written: nothing reaches the game. */
+#define WORM_VT      0x006644C8u
+#define WORM_SIZE    0x41Cu
+#define WORM_STATE   0x44u
+#define WS_JETPACK   0x78u
+#define WS_ROPE      0x7Bu
+#define WORMS_MAX    64
+#define WORMS_SCAN_MS 2000
+static uint32_t g_worms[WORMS_MAX];
+static int g_nworms;
+static uint64_t g_worms_at;
+
+int aim_worm_flying(void)
+{
+    uint64_t now = SDL_GetTicks();
+    int i, stale = 0;
+    if (!aim_ready()) { g_nworms = 0; return 0; }
+    if (!g_worms_at || now - g_worms_at >= WORMS_SCAN_MS) {
+        g_nworms = guest_heap_find(WORM_VT, WORM_SIZE, g_worms, WORMS_MAX);
+        g_worms_at = now;
+        if (g_trace) {
+            static int last = -1;
+            if (g_nworms != last) port_log("[AIM] %d worms\n", g_nworms);
+            last = g_nworms;
+        }
+    }
+    for (i = 0; i < g_nworms; i++) {
+        uint32_t w = g_worms[i], s;
+        if (MEM32(w) != WORM_VT) { stale = 1; continue; }             /* gone (freed) */
+        s = MEM32(w + WORM_STATE);
+        if (s == WS_ROPE || s == WS_JETPACK) return 1;
+    }
+    if (stale) g_worms_at = 0;
+    return 0;
+}
+
 void aim_install(void)
 {
     g_trace = getenv("WA_TRACE_AIM") != NULL;
@@ -255,6 +294,8 @@ void aim_match_end(void)
 {
     g_view_disp = 0;
     g_dd = 0;
+    g_nworms = 0;
+    g_worms_at = 0;
 }
 
 int aim_view_max(int *w, int *h)
