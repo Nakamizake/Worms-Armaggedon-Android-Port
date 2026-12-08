@@ -76,6 +76,8 @@ Your teams and their stats (the folder's `User` folder) come along with the copy
 ## Playing with PC players
 
 Both sides must run Worms Armageddon 3.8.1, without mods that change the game.
+- **Your name**: the **Network** screen starts with the name `Player`. Tap the name box and
+  type yours with the keyboard button: two players with the same name cannot join each other.
 - **LAN**: phone and PC on the same Wi-Fi, then **Network** > **LAN** on both.
 - **Online**: **Network** > **WormNET**, as on the PC.
 

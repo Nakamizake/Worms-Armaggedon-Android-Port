@@ -525,3 +525,7 @@ SDLActivity Java classes.
   (539 MB) and as a folder (560 MB, a few minutes through the picker) were copied and the game
   started; a restart from the launcher went straight to the game.
 - `README.md` is the player's guide (install, controls, limits) and the build overview.
+- 1.0.1: the Network menu stopped the game on a fresh install ("not implemented: steam
+  ISteamFriends slot 0"). With no player name saved, WA asks Steam for the persona name
+  (`GetPersonaName`, its only ISteamFriends call, at 0x4A8B5C); our stub now answers NULL and WA
+  falls back to "Player", as without Steam. Earlier tests always had a name saved.

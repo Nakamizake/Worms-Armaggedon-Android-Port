@@ -262,19 +262,24 @@ static uint32_t steam_iface(const char *name, const w32_handler *impl, const uin
 W32(steam_apps_subscribed_app) { RET(1, 1); }
 /* ISteamUtils: 10 = SetOverlayNotificationPosition(pos); nothing to place. */
 W32(steam_utils_overlay_pos) { RET(1, 0); }
+/* ISteamFriends: 0 = GetPersonaName(), the Steam name. WA asks for it when the network menu
+ * opens with no player name saved yet (a fresh install), and copes with NULL: it falls back
+ * as the non-Steam build does (0x4A8B64). */
+W32(steam_friends_persona_name) { RET(0, 0); }
 
 static uint32_t g_steam_apps, g_steam_utils, g_steam_friends;
 
 static void steam_objects(void)
 {
-    static w32_handler apps[STEAM_SLOTS], utils[STEAM_SLOTS];
-    static uint8_t apps_n[STEAM_SLOTS], utils_n[STEAM_SLOTS];
+    static w32_handler apps[STEAM_SLOTS], utils[STEAM_SLOTS], friends[STEAM_SLOTS];
+    static uint8_t apps_n[STEAM_SLOTS], utils_n[STEAM_SLOTS], friends_n[STEAM_SLOTS];
     if (g_steam_apps) return;
     apps[6] = w_steam_apps_subscribed_app; apps_n[6] = 1;
     utils[10] = w_steam_utils_overlay_pos; utils_n[10] = 1;
+    friends[0] = w_steam_friends_persona_name;
     g_steam_apps = steam_iface("ISteamApps", apps, apps_n);
     g_steam_utils = steam_iface("ISteamUtils", utils, utils_n);
-    g_steam_friends = steam_iface("ISteamFriends", NULL, NULL);
+    g_steam_friends = steam_iface("ISteamFriends", friends, friends_n);
 }
 
 W32(SteamAPI_RestartAppIfNecessary) { RET_C(0); }
