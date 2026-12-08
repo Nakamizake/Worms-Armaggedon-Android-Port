@@ -1028,9 +1028,11 @@ static int g_quit_posted;
 /*
  * Touch as a mouse (Android; SDL's own touch-to-mouse is off there). One finger:
  * - a tap is a left click where it lands;
- * - held still for TOUCH_HOLD_MS it is the right button, down until the finger lifts
- *   (WA's right click: map editor, weapon menu in a match);
- * - moved first, it is a left-button drag from where it landed.
+ * - held still for TOUCH_HOLD_MS and lifted there, it is a right click (WA's options step
+ *   back with it); in a match nothing (it opened the weapon panel by accident: the weapons
+ *   button does that);
+ * - moved, at once or after a hold, it is a left-button drag from where it landed (a scroll
+ *   bar's thumb: a held finger used to become the right button there).
  * In a match (WA hides the cursor and reads relative motion; aim.c has its mouse reader):
  * - a drag moves the camera, the map following the finger, and clicks nothing;
  * - a tap while a weapon wants a target (teleport, air strike, girder...) puts WA's cursor
@@ -1039,7 +1041,11 @@ static int g_quit_posted;
  *   around the point between them, and that point drags the map too (match_zoom).
  */
 #define TOUCH_HOLD_MS  450
-enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT, T_PAN, T_PINCH, T_PINCH_END };
+/* T_HELD: a finger kept still past TOUCH_HOLD_MS, nothing pressed yet: lifted there it is
+ * the right button (a click) outside a match and nothing in one (the weapons button opens
+ * the panel); moved, it is a left drag from where it landed (WA's scroll bars) or the
+ * camera in a match. */
+enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT, T_PAN, T_PINCH, T_PINCH_END, T_HELD };
 static int g_touch;
 static SDL_FingerID g_touch_finger;
 static float g_touch_x0, g_touch_y0, g_touch_x, g_touch_y;
@@ -1203,7 +1209,8 @@ static void touch_event(const SDL_TouchFingerEvent *f)
             g_touch_x0 = g_touch_x = x;
             g_touch_y0 = g_touch_y = y;
             if (!g_rel) touch_point(x, y);
-        } else if ((g_touch == T_PENDING || g_touch == T_PAN) && g_rel && aim_ready() && !user_box_open()) {
+        } else if ((g_touch == T_PENDING || g_touch == T_PAN || g_touch == T_HELD) && g_rel && aim_ready() &&
+                   !user_box_open()) {
             float dx = x - g_touch_x, dy = y - g_touch_y;
             g_touch = T_PINCH;                                /* a second finger on the map */
             g_pinch_finger = f->fingerID;
@@ -1237,13 +1244,14 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     if (g_touch == T_NONE || f->fingerID != g_touch_finger) return;
     if (f->type == SDL_EVENT_FINGER_MOTION) {
         if (user_box_open()) {                                /* a box: where it lifts counts */
-            if (g_touch == T_PENDING && (SDL_fabsf(x - g_touch_x0) >= slop || SDL_fabsf(y - g_touch_y0) >= slop))
+            if ((g_touch == T_PENDING || g_touch == T_HELD) &&
+                (SDL_fabsf(x - g_touch_x0) >= slop || SDL_fabsf(y - g_touch_y0) >= slop))
                 g_touch = T_LEFT;
             g_touch_x = x;
             g_touch_y = y;
             return;
         }
-        if (g_touch == T_PENDING) {
+        if (g_touch == T_PENDING || g_touch == T_HELD) {
             if (SDL_fabsf(x - g_touch_x0) < slop && SDL_fabsf(y - g_touch_y0) < slop) return;
             if (g_rel && aim_ready()) {
                 g_touch = T_PAN;                              /* a match: the camera, no click */
@@ -1273,7 +1281,19 @@ static void touch_event(const SDL_TouchFingerEvent *f)
         g_touch = T_NONE;                                         /* (a dimmed line: nothing) */
         return;
     }
-    if (g_touch == T_PENDING && g_rel && aim_targeting()) {  /* a tap while aiming: there */
+    if (g_touch == T_HELD) {                                  /* held still, lifted */
+        if (g_rel && aim_ready()) {
+            if (aim_targeting()) {                                /* (a slow tap while aiming) */
+                float vx, vy, vw, vh;
+                user_view_rect(&vx, &vy, &vw, &vh);
+                if (!aim_busy()) aim_tap((x - vx) * (float)g_sdl_w / vw, (y - vy) * (float)g_sdl_h / vh);
+            }
+        } else {
+            right_button(1);                                      /* a right click */
+            g_touch_up_b = 2;
+            g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
+        }
+    } else if (g_touch == T_PENDING && g_rel && aim_targeting()) {  /* a tap while aiming: there */
         float vx, vy, vw, vh;
         user_view_rect(&vx, &vy, &vw, &vh);
         if (!aim_busy()) aim_tap((x - vx) * (float)g_sdl_w / vw, (y - vy) * (float)g_sdl_h / vh);
@@ -1361,8 +1381,7 @@ static uint32_t touch_tick(void)
     }
     if (g_touch == T_PENDING) {
         if (now >= g_touch_t0 + TOUCH_HOLD_MS) {
-            g_touch = T_RIGHT;
-            right_button(1);
+            g_touch = T_HELD;                                /* the lift (or a move) says what */
         } else {
             next = SDL_min(next, (uint32_t)(g_touch_t0 + TOUCH_HOLD_MS - now));
         }

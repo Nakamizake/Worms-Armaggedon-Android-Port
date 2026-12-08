@@ -1304,6 +1304,26 @@ static int box_still_there(int w, int h, const int *r)
            line_grey(h, r[2], r[1], r[2], r[3]) >= BOX_LINE_PCT;
 }
 
+/* A box shown last frame that failed its check: why, in the port's log (port_log.txt, which
+ * a phone keeps in the app's data folder), a few hundred times a run at most. Its borders'
+ * grey shares, and what the search found instead. */
+static void box_lost_log(int w, int h, int prev, const int *was, int kind, const int *r)
+{
+    static int n;
+    int t = 0, b = 0, l = 0, rt = 0;
+    if (n >= 300) return;
+    n++;
+    if (was[0] >= 0 && was[1] >= 0 && was[2] < w && was[3] < h && was[2] > was[0] && was[3] > was[1]) {
+        t = line_grey(h, was[0], was[1], was[2], was[1]);
+        b = line_grey(h, was[0], was[3], was[2], was[3]);
+        l = line_grey(h, was[0], was[1], was[0], was[3]);
+        rt = line_grey(h, was[2], was[1], was[2], was[3]);
+    }
+    port_log("[BOX] lost %d %d,%d..%d,%d (grey %% top %d bottom %d left %d right %d, frame %dx%d)"
+             " -> %d %d,%d..%d,%d\n", prev, was[0], was[1], was[2], was[3], t, b, l, rt, w, h,
+             kind, kind ? r[0] : 0, kind ? r[1] : 0, kind ? r[2] : 0, kind ? r[3] : 0);
+}
+
 /* A box roughly found by one side (the right one, r[2], if dir < 0; else the left one,
  * r[0]) and that side's grey run r[1]..r[3]: its top and bottom are the first and last rows
  * whose grey line runs from that side for min_w pixels at least (gaps of 16), and its far
@@ -1404,9 +1424,15 @@ static void gles_find_box(void)
     if (!box_buf_need((size_t)SDL_max(BOX_STRIP * h, w) * 4)) { touchpad_box_set(0, NULL, NULL); return; }
     p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
     prev = zoomed ? 0 : touchpad_box_rect(r);
-    if (prev && box_still_there(w, h, r)) kind = prev;
-    else if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
-    else if (find_menu(w, h, r)) kind = TOUCH_BOX_MENU;
+    if (prev && box_still_there(w, h, r)) {
+        kind = prev;
+    } else {
+        int was[4];
+        memcpy(was, r, sizeof(was));
+        if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
+        else if (find_menu(w, h, r)) kind = TOUCH_BOX_MENU;
+        if (prev) box_lost_log(w, h, prev, was, kind, r);
+    }
     if (kind == TOUCH_BOX_MENU) find_menu_sub(w, h, r, sub, &sub_on);
     if (kind && zoomed) {               /* a box comes up in the full view (message.c) */
         user_zoom_box();
@@ -1440,11 +1466,11 @@ static void pad_quad(GVert *q, const TouchQuad *t, int ww, int wh)
 
 static void gles_draw_pad(int ww, int wh)
 {
-    TouchQuad tq[16], pq[3];
+    TouchQuad tq[24], pq[3];
     GVert q[4];
     int i, n, np;
     touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
-    n = touchpad_quads(tq, 16);
+    n = touchpad_quads(tq, 24);
     np = touchpad_box_quads(pq, 3);             /* gles_find_box ran on this frame */
     if ((n <= 0 && np <= 0 && !touchpad_box_dim()) || ww <= 0 || wh <= 0) return;
     p_glEnable(GL_BLEND);

@@ -146,6 +146,30 @@ int aim_worm_flying(void)
     return 0;
 }
 
+/* The weapon in hand: DDGame +0x548 points to a block (0x208 bytes) whose +0x1BC is the
+ * weapon WA's panel last gave (1 bazooka, 6 grenade, 7 cluster bomb...: memory snapshots of
+ * those choices). 0 if unknown. Only read. */
+#define DD_WEAPONS     0x548u
+#define WEAPONS_SIZE   0x208u
+#define WEAPON_SEL     0x1BCu
+int aim_weapon(void)
+{
+    uint32_t w;
+    if (!aim_ready()) return 0;
+    w = MEM32(g_dd + DD_WEAPONS);
+    if (!w || !guest_is_heap_block(w) || guest_msize(w) < WEAPONS_SIZE) return 0;
+    if (getenv("WA_TRACE_WEAPON")) {                   /* what changes in that block */
+        static uint32_t last[WEAPONS_SIZE / 4], at;
+        for (uint32_t i = 0; i < WEAPONS_SIZE / 4; i++) {
+            uint32_t v = MEM32(w + 4 * i);
+            if (at == w && v != last[i]) port_log("[WEAPON] +%X %X -> %X\n", 4 * i, last[i], v);
+            last[i] = v;
+        }
+        at = w;
+    }
+    return (int)MEM32(w + WEAPON_SEL);
+}
+
 void aim_install(void)
 {
     g_trace = getenv("WA_TRACE_AIM") != NULL;

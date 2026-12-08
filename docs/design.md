@@ -387,9 +387,13 @@ SDLActivity Java classes.
   windowed mode and WormKit modules (Android). WA's options still show them and keep a choice
   in memory, but it applies them only after a restart, and the registry then reads our value:
   a match after picking Direct3D still drew with OpenGL.
-- Touch (`message.c`, `touch_event`): a tap is a left click, a finger held still for 450 ms is
-  the right button until it lifts (weapon menu in a match, map editor), a finger moved first is
-  a left drag. In a match (relative mouse) a drag only moves the camera, never clicks.
+- Touch (`message.c`, `touch_event`): a tap is a left click, a finger moved first is a left
+  drag. In a match (relative mouse) a drag only moves the camera, never clicks. A finger held
+  still for 450 ms presses nothing yet (`T_HELD`): moved after that it is a left drag from where
+  it landed (a frontend scroll bar, the team list), lifted it is a right click outside a match
+  (map editor, team list) and nothing in a match, where the weapons button opens the panel. It
+  used to press the right button at once, so holding opened the panel and a scroll bar could
+  not be dragged (phone test, 2026-12-08).
 - Aiming by touch (`aim.c`): in a match WA adds up WM_MOUSEMOVE motion and its mouse object
   hands it each frame to whoever reads it: the camera, or the cursor of a weapon that wants a
   target (teleport, air strike, girder...). That reader (the object's second method) is a host
@@ -443,6 +447,19 @@ SDLActivity Java classes.
   their state word (+0x44): 0x7B on the rope, 0x78 with the jet pack (found by diffing heap
   dumps, `WA_MEMSNAP`: with it set, a file `snap_req` holding a tag in the app's data folder
   makes the next frame write `snap_<tag>.bin`, the image and every heap chunk).
+- Stick or arrows (`touchpad.c`): on the rope or the jet pack a small button above the stick
+  switches between the stick and the four arrows; the choice is kept in the registry
+  (`HKCU\Software\WAPort\Touch`, `FlyStick`), stick by default.
+- Fuse (`touchpad.c`): with a grenade, cluster bomb or banana bomb in hand (weapon ids 6-8) a
+  stopwatch button shows beside jump; it opens a row of 1-5 (WA's own fuse keys, one digit
+  pressed for 90 ms) that closes once a digit is picked. The weapon in hand is the dword
+  +0x1BC of WA's weapon block (a 0x208-byte heap block at DDGame +0x548, `aim_weapon`; ids in
+  WA's weapon order, 1 bazooka). `WA_TRACE_WEAPON=1` logs that block's changes.
+- Box flicker, second phone test: still blinking on the phone, never on the emulator. A box
+  shown now survives up to 3 frames where nothing is found (`BOX_GRACE`; a box that moved
+  still goes at once, which is WA's closing animation), and when a shown box is lost the
+  frame's grey borders are logged to `port_log.txt` in the app's data folder (`[BOX] lost`,
+  300 lines at most) so a phone's log tells why.
 - Training (phone test): "the mission found is not the mission defined - -1". WA's mission
   files (`DATA/Mission/*.wam`) indent their keys with tabs, and our GetPrivateProfileString
   only skipped spaces, so no key matched. Like Windows, blanks around the key, the `=` and the

@@ -213,6 +213,7 @@ void aim_view_size(int w, int h);       /* WA lays out its view and HUD for w x 
 int aim_view_zoomed(void);              /* a view smaller than the frame is on */
 void aim_match_end(void);               /* out of a match: no camera, no closer view */
 int aim_worm_flying(void);               /* a worm on the ninja rope or the jet pack */
+int aim_weapon(void);                    /* the weapon in hand (WA's number), 0 if unknown */
 void user_zoom_box(void);               /* opengl.c: a box of WA's is up in a closer view */
 void user_restore_later(uint32_t hwnd);                                     /* a box of WA's is up in a match (TOUCH_BOX_*) */
 int gl_use_gles(void);                 /* opengl.c: GL calls translated to OpenGL ES 2.0 */
