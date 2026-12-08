@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The port's APK (tools/apk.sh). SDL's own SDLActivity (from the SDL3 .aar)
-     loads libSDL3.so and libmain.so and calls SDL_main: no Java code of ours. -->
+<!-- The port's APK (tools/apk.sh). SetupActivity (android/java) is the launcher: on the
+     first start it copies the player's own game folder into the app, then starts SDL's
+     own SDLActivity (from the SDL3 .aar), which loads libSDL3.so and libmain.so and calls
+     SDL_main. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.waport.android">
 
@@ -23,16 +25,23 @@
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <activity
-            android:name="org.libsdl.app.SDLActivity"
+            android:name="org.waport.android.SetupActivity"
             android:exported="true"
-            android:launchMode="singleInstance"
             android:screenOrientation="sensorLandscape"
-            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
-            android:preferMinimalPostProcessing="true">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Exported: tools/android_run.sh starts it directly (am start). -->
+        <activity
+            android:name="org.libsdl.app.SDLActivity"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true" />
     </application>
 </manifest>

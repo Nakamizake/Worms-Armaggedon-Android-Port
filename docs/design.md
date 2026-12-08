@@ -504,3 +504,24 @@ SDLActivity Java classes.
   the safe zone. It stays in local/.
 - The bundled game leaves out its owner's play data: teams (the save), replays, logs, saved
   maps, last maps and thumbnails, WormKit modules. WA starts fine without them.
+
+### Public APK (2026-12-08)
+- `WA_RELEASE=1 tools/apk.sh` builds `local/apk/WA-Port-<version>.apk` for the GitHub
+  releases: no game files, not debuggable, version name from `VERSION` in `tools/apk.sh`, and
+  an icon of our own (`tools/make_icon.py`, a grenade drawn in code) instead of WA.exe's. Same
+  signing key as the test builds (`local/apk/debug.keystore`, never committed), so it installs
+  over them and later releases must use it too.
+- First start (`android/java/org/waport/android/SetupActivity.java`, the launcher activity;
+  compiled by `tools/apk.sh` with javac and d8, still no Gradle): with no `files/game/WA.exe`
+  (internal or external) and no bundled game it asks for the player's own game folder, picked
+  with the system picker (`ACTION_OPEN_DOCUMENT_TREE`; WA.exe searched up to 3 folders deep,
+  since Android will not hand out `Download` itself) or a .zip of it (`ACTION_OPEN_DOCUMENT`,
+  unpacked with `ZipInputStream`, entries outside the target dropped). `WA.exe` must be the
+  Steam 3.8.1 file: its SHA-256 is checked (before copying a folder, after unpacking a .zip),
+  since the lifted code is that file's. Files go to `files/game.import` and are renamed to
+  `files/game` once whole, then SDLActivity starts; later starts go straight to it. Texts in
+  English, or Portuguese when the phone is set to it.
+- Emulator (x86_64 build): a fake WA.exe was refused with the message; the game as a .zip
+  (539 MB) and as a folder (560 MB, a few minutes through the picker) were copied and the game
+  started; a restart from the launcher went straight to the game.
+- `README.md` is the player's guide (install, controls, limits) and the build overview.
