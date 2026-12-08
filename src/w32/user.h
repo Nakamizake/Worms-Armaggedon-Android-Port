@@ -169,6 +169,7 @@ void set_active(uint32_t hwnd);
 /* ---- the SDL window ---- */
 void w32_video_init(void);
 void w32_screen_size(int *w, int *h);
+void w32_screen_shape(int lines, int *w, int *h);  /* the screen's shape at that many lines */
 int w32_screen_mode_ok(int w, int h);   /* one of the sizes EnumDisplaySettings lists */
 SDL_Window *user_sdl_window(void);
 uint32_t user_sdl_hwnd(void);
@@ -200,6 +201,18 @@ int user_cursor_hidden(void);
 void user_key(SDL_Scancode sc, int down);                    /* touchpad.c's buttons */
 void user_mouse_button(int b, int down);                     /* 0 left, 1 middle, 2 right */
 int user_box_open(void);
+/* aim.c: WA's mouse reader, for touch in a match */
+int aim_ready(void);                    /* hooked, and a match's camera seen */
+int aim_targeting(void);                /* a weapon's cursor is reading the mouse */
+void aim_tap(float gx, float gy);       /* put that cursor on the client point gx, gy */
+void aim_pan(float dx, float dy);       /* move the camera's target, map pixels */
+int aim_click_due(void);                /* the tap's move is in: click now */
+int aim_busy(void);
+int aim_view_max(int *w, int *h);       /* the match's frame: the largest view */
+void aim_view_size(int w, int h);       /* WA lays out its view and HUD for w x h */
+int aim_view_zoomed(void);              /* a view smaller than the frame is on */
+void aim_match_end(void);               /* out of a match: no camera, no closer view */
+void user_zoom_box(void);               /* opengl.c: a box of WA's is up in a closer view */
 void user_restore_later(uint32_t hwnd);                                     /* a box of WA's is up in a match (TOUCH_BOX_*) */
 int gl_use_gles(void);                 /* opengl.c: GL calls translated to OpenGL ES 2.0 */
 

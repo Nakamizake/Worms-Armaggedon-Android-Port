@@ -33,6 +33,7 @@ char g_host_data_dir[1024];
 extern char g_command_line[1024];
 extern int w32_trace;
 void w32_env_init(void);
+void aim_install(void);
 int settings_load(void);
 void port_flush_settings(void);
 
@@ -222,6 +223,7 @@ static int game_main(void)
         if (!pe_load(exe)) return 1;
     }
     w32_env_init();
+    aim_install();                                          /* touch aiming (w32/aim.c) */
     if (!settings_load()) return 1;
     thread_init_guest_main();
     port_log("[BOOT] entering guest at 0x%08X\n", WA_ENTRY);

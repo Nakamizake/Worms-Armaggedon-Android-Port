@@ -109,9 +109,17 @@ void w32_screen_size(int *w, int *h)
     const char *e = getenv("WA_SCREEN_H");
     shape_size(e && atoi(e) > 0 ? atoi(e) : 600, w, h);
 }
+void w32_screen_shape(int lines, int *w, int *h) { shape_size(lines, w, h); }
 #else
 int w32_screen_mode_ok(int w, int h) { (void)w; (void)h; return 1; }
 void w32_screen_size(int *w, int *h) { real_screen_size(w, h); }
+void w32_screen_shape(int lines, int *w, int *h)
+{
+    int rw, rh;
+    real_screen_size(&rw, &rh);
+    *h = lines;
+    *w = (int)((double)lines * rw / (rh > 0 ? rh : 1) / 8.0 + 0.5) * 8;
+}
 #endif
 
 /* Windows 10 at 100% scale, classic metrics. */

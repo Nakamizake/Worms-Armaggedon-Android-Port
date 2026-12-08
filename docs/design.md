@@ -389,7 +389,29 @@ SDLActivity Java classes.
   a match after picking Direct3D still drew with OpenGL.
 - Touch (`message.c`, `touch_event`): a tap is a left click, a finger held still for 450 ms is
   the right button until it lifts (weapon menu in a match, map editor), a finger moved first is
-  a left drag. In a match (relative mouse) a drag moves the map with the finger.
+  a left drag. In a match (relative mouse) a drag only moves the camera, never clicks.
+- Aiming by touch (`aim.c`): in a match WA adds up WM_MOUSEMOVE motion and its mouse object
+  hands it each frame to whoever reads it: the camera, or the cursor of a weapon that wants a
+  target (teleport, air strike, girder...). That reader (the object's second method) is a host
+  function doing what WA's does, and it sees who reads. A drag moves the camera's target
+  (DDGame +0x8CBC) as the mouse would. A tap while a cursor reads hands it, once, the exact
+  motion from the cursor to the map point under the finger, and a frame later `message.c`
+  clicks: the click is what reaches the other players, as from a mouse.
+- Pinch zoom: two fingers on the map zoom in and out around the point between them (that point
+  also drags the map), from the frame's size down to 296 lines, and the zoom lasts the match.
+  WA makes its frame (display object, DDGame +4) at the match's start and never grows it, and
+  some HUD keeps its place on that frame (the team bars). So the window shrinks to the zoom's
+  size and `aim.c` hooks three methods of the display: its size answers the smaller view, and
+  the origin and clip rectangle WA sets go to the frame's middle by half the difference, where
+  WA then lays out the view and its HUD (timer, team bars, wind). `opengl.c` keeps its buffer
+  at the frame's size while zoomed and shows its middle (a clip-space shift of WA's drawing,
+  with a viewport larger than the buffer, did nothing on the emulator's GLES). WA opens no
+  weapon panel in a view shorter than the panel: the right button in a closer view first
+  brings the whole view back and goes down once WA draws at that size, and a box seen in a
+  closer view (the match menu) does the same; the closer view returns 500 ms after the box is
+  gone. In a match the mouse sits where WA re-centres it, the middle of the match's window,
+  which a closer view no longer contains: clicks go to the window regardless. The state is
+  dropped when WA shows its cursor again (out of the match).
 - Match buttons (`touchpad.c`, drawn by `opengl.c` over the frame in the GLES present pass):
   d-pad (walk, aim), fire (held: power), jump, high jump, weapons (right button), match menu
   (Esc) and next worm (Tab), several fingers at once. A button stays down at least 90 ms: WA

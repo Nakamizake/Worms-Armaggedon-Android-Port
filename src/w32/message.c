@@ -836,10 +836,13 @@ static void warp_real_mouse(int32_t sx, int32_t sy)
                           vy + (float)(sy - oy) * vh / (float)g_sdl_h);
 }
 
+static void match_zoom_end(void);
+
 void mouse_mode_update(void)
 {
     int want = g_sdl_win && user_cursor_hidden() &&
                (SDL_GetWindowFlags(g_sdl_win) & SDL_WINDOW_INPUT_FOCUS);
+    if (!user_cursor_hidden()) match_zoom_end();          /* WA's cursor: out of a match */
     if (want == g_rel) return;
     g_rel = want;
     g_rel_fx = g_rel_fy = 0;
@@ -904,6 +907,22 @@ static void post_to(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp)
 /* Double clicks: per button, the last press. */
 static struct { uint64_t t; int32_t x, y; uint32_t hwnd; } g_last_down[3];
 
+/* The window under the mouse. In a match the mouse is WA's to re-centre, and a match seen
+ * closer (pinch zoom) has a smaller window than the one WA centres it in: it counts as on
+ * the window, at its nearest point. */
+static uint32_t mouse_target(void)
+{
+    int x = g_mouse_x, y = g_mouse_y, ox = 0, oy = 0;
+    Wnd *w;
+    if (g_capture) return g_capture;
+    if (g_rel && (w = wnd_get(g_sdl_hwnd))) {
+        wnd_client_origin(w, &ox, &oy);
+        x = SDL_clamp(x, ox, ox + g_sdl_w - 1);
+        y = SDL_clamp(y, oy, oy + g_sdl_h - 1);
+    }
+    return wnd_from_point(x, y);
+}
+
 static void mouse_button(int b, int down)
 {
     static const uint8_t vks[3] = { 0x01, 0x04, 0x02 };     /* SDL left, middle, right */
@@ -913,7 +932,7 @@ static void mouse_button(int b, int down)
     Wnd *t;
     int cx, cy;
     key_set(vks[b], down);
-    target = g_capture ? g_capture : wnd_from_point(g_mouse_x, g_mouse_y);
+    target = mouse_target();
     t = wnd_get(target);
     if (!t) return;
     if (down) {
@@ -945,7 +964,7 @@ static void mouse_button(int b, int down)
 
 static void mouse_moved(void)
 {
-    uint32_t target = g_capture ? g_capture : wnd_from_point(g_mouse_x, g_mouse_y);
+    uint32_t target = mouse_target();
     Wnd *t = wnd_get(target);
     int cx, cy;
     if (!t) return;
@@ -1012,15 +1031,148 @@ static int g_quit_posted;
  * - held still for TOUCH_HOLD_MS it is the right button, down until the finger lifts
  *   (WA's right click: map editor, weapon menu in a match);
  * - moved first, it is a left-button drag from where it landed.
- * While WA hides the cursor and reads relative motion (a match), the finger's motion
- * moves the game's cursor by as much as it moves on the screen.
+ * In a match (WA hides the cursor and reads relative motion; aim.c has its mouse reader):
+ * - a drag moves the camera, the map following the finger, and clicks nothing;
+ * - a tap while a weapon wants a target (teleport, air strike, girder...) puts WA's cursor
+ *   under the finger and clicks there (aim.c); otherwise it is a click;
+ * - a second finger makes a pinch: spreading the fingers zooms in, closing them zooms out,
+ *   around the point between them, and that point drags the map too (match_zoom).
  */
 #define TOUCH_HOLD_MS  450
-enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT };
+enum { T_NONE, T_PENDING, T_LEFT, T_RIGHT, T_PAN, T_PINCH, T_PINCH_END };
 static int g_touch;
 static SDL_FingerID g_touch_finger;
 static float g_touch_x0, g_touch_y0, g_touch_x, g_touch_y;
 static uint64_t g_touch_t0;
+
+/* Pinch zoom. A match is drawn one game pixel per pixel of its frame, and opengl.c scales
+ * what the window shows to the screen: a smaller window is a closer view. WA keeps the frame
+ * it made at the match's start; aim.c has it lay its view and HUD out for the smaller size
+ * in the frame's middle, and opengl.c shows that middle. The zoom is the window's height in
+ * lines, of the screen's shape, between ZOOM_MIN_LINES and the frame's own. It lasts the
+ * match: the next one opens at the size WA's options give. */
+#define ZOOM_MIN_LINES 296
+#define ZOOM_STEP_MS   50                  /* at most one resize this often */
+static SDL_FingerID g_pinch_finger;
+static float g_pinch_x, g_pinch_y;         /* the second finger */
+static float g_pinch_d0;                   /* the fingers' distance at the start */
+static int g_pinch_h0;                     /* lines at the start */
+static float g_pinch_mx, g_pinch_my;       /* the point between them, last seen */
+static int g_zoom_want;                    /* lines to go to (0: none) */
+static uint64_t g_zoom_at;                 /* the last resize */
+
+static void match_zoom_apply(void)
+{
+    Wnd *w = wnd_get(g_sdl_hwnd);
+    int nw, nh, mw, mh;
+    float vx, vy, vw, vh;
+    if (!w || !g_zoom_want) return;
+    w32_screen_shape(g_zoom_want, &nw, &nh);
+    g_zoom_want = 0;
+    if (!aim_view_max(&mw, &mh)) return;
+    if (nh >= mh) { nw = mw; nh = mh; }                   /* not past the match's frame */
+    if (nw == g_sdl_w && nh == g_sdl_h) return;
+    /* The map point under the fingers' middle stays there: as a share of the view from its
+     * middle, it is that share of the old size away from the camera and of the new one. */
+    user_view_rect(&vx, &vy, &vw, &vh);
+    aim_pan((g_pinch_mx - (vx + vw / 2.0f)) / vw * (float)(g_sdl_w - nw),
+            (g_pinch_my - (vy + vh / 2.0f)) / vh * (float)(g_sdl_h - nh));
+    g_zoom_at = SDL_GetTicks();
+    if (getenv("WA_TRACE_AIM")) port_log("[ZOOM] %dx%d -> %dx%d\n", g_sdl_w, g_sdl_h, nw, nh);
+    wnd_set_pos(w, 0, 0, nw + w->bl + w->br, nh + w->bt + w->bb, 2u | 4u);   /* NOMOVE, NOZORDER */
+    aim_view_size(nw, nh);
+}
+
+/* WA lays its boxes (weapon panel, match menu) out for the whole frame, and opens no weapon
+ * panel in a view shorter than it: the right button in a closer view brings the whole view
+ * back first and goes down once WA draws at that size (ZOOM_RB_MS on), and a box seen in a
+ * closer view (opengl.c) brings it back too. The closer view returns ZOOM_BOX_MS after the
+ * box is gone. */
+#define ZOOM_BOX_MS 500
+#define ZOOM_RB_MS  120
+static int g_zoom_back;                    /* lines to go back to (0: none) */
+static uint64_t g_zoom_box_at;             /* the box last seen (or asked for) */
+static int g_rb_held;                      /* the right button: 1 down to send, 2 down and up */
+
+static void zoom_at_middle(void)           /* the next resize keeps the view's middle */
+{
+    float vx, vy, vw, vh;
+    user_view_rect(&vx, &vy, &vw, &vh);
+    g_pinch_mx = vx + vw / 2.0f;
+    g_pinch_my = vy + vh / 2.0f;
+}
+
+void user_zoom_box(void)
+{
+    if (!g_zoom_back) g_zoom_back = g_sdl_h;
+    g_zoom_box_at = SDL_GetTicks();
+    g_zoom_want = 1 << 16;                 /* the whole frame (match_zoom_apply caps it) */
+    zoom_at_middle();
+}
+
+static void right_button(int down)
+{
+    if (down && g_rel && aim_view_zoomed()) {
+        user_zoom_box();
+        g_rb_held = 1;
+        return;
+    }
+    if (g_rb_held) {
+        if (!down) g_rb_held = 2;
+        return;
+    }
+    mouse_button(2, down);
+}
+
+static void match_zoom_end(void)
+{
+    g_zoom_want = g_zoom_back = g_rb_held = 0;
+    aim_match_end();
+}
+
+static uint32_t zoom_box_tick(uint64_t now)
+{
+    if (g_rb_held) {                       /* the right button, once the whole view is in */
+        if (!aim_ready()) {
+            g_rb_held = 0;
+        } else if (g_zoom_want || aim_view_zoomed() || now < g_zoom_at + ZOOM_RB_MS) {
+            return 16;
+        } else {
+            mouse_button(2, 1);
+            if (g_rb_held == 2) {
+                g_touch_up_b = 2;
+                g_touch_up_at = now + TOUCH_UP_MS;
+            }
+            g_rb_held = 0;
+            g_zoom_box_at = now;
+        }
+    }
+    if (!g_zoom_back) return 0xFFFFFFFFu;
+    if (!aim_ready() || g_touch == T_PINCH) { g_zoom_back = 0; return 0xFFFFFFFFu; }
+    if (user_box_open() || touchpad_box_seen()) g_zoom_box_at = now;    /* (or sliding in) */
+    if (now < g_zoom_box_at + ZOOM_BOX_MS) return (uint32_t)(g_zoom_box_at + ZOOM_BOX_MS - now);
+    g_zoom_want = g_zoom_back;
+    g_zoom_back = 0;
+    zoom_at_middle();
+    return 0;
+}
+
+static void pinch_update(void)
+{
+    float dx = g_pinch_x - g_touch_x, dy = g_pinch_y - g_touch_y;
+    float d = SDL_max(SDL_sqrtf(dx * dx + dy * dy), 1.0f);
+    float mx = (g_touch_x + g_pinch_x) / 2.0f, my = (g_touch_y + g_pinch_y) / 2.0f;
+    float vx, vy, vw, vh;
+    int lines = (int)((float)g_pinch_h0 * g_pinch_d0 / d);
+    user_view_rect(&vx, &vy, &vw, &vh);
+    aim_pan((g_pinch_mx - mx) * (float)g_sdl_w / vw, (g_pinch_my - my) * (float)g_sdl_h / vh);
+    g_pinch_mx = mx;
+    g_pinch_my = my;
+    lines = (SDL_max(lines, ZOOM_MIN_LINES) + 4) / 8 * 8;
+    if (lines == g_sdl_h) return;
+    g_zoom_want = lines;
+    if (SDL_GetTicks() >= g_zoom_at + ZOOM_STEP_MS) match_zoom_apply();     /* else touch_tick */
+}
 
 static void touch_point(float x, float y)
 {
@@ -1038,16 +1190,48 @@ static void touch_event(const SDL_TouchFingerEvent *f)
     SDL_GetWindowSize(g_sdl_win, &ww, &wh);
     x = f->x * (float)ww;
     y = f->y * (float)wh;
+    if (getenv("WA_TRACE_TOUCH") && f->type != SDL_EVENT_FINGER_MOTION)
+        port_log("[TOUCH] %s finger %d at %.0f,%.0f (state %d)\n", f->type == SDL_EVENT_FINGER_DOWN ? "down" : "up",
+                 (int)f->fingerID, x, y, g_touch);
     if (touchpad_finger(f->type, f->fingerID, x, y)) return;   /* an on-screen button's */
     slop = (float)wh * 0.03f;                                 /* a finger's wobble */
     if (f->type == SDL_EVENT_FINGER_DOWN) {
-        if (g_touch != T_NONE) return;                        /* one finger only, for now */
-        g_touch = T_PENDING;
-        g_touch_finger = f->fingerID;
-        g_touch_t0 = SDL_GetTicks();
-        g_touch_x0 = g_touch_x = x;
-        g_touch_y0 = g_touch_y = y;
-        if (!g_rel) touch_point(x, y);
+        if (g_touch == T_NONE) {
+            g_touch = T_PENDING;
+            g_touch_finger = f->fingerID;
+            g_touch_t0 = SDL_GetTicks();
+            g_touch_x0 = g_touch_x = x;
+            g_touch_y0 = g_touch_y = y;
+            if (!g_rel) touch_point(x, y);
+        } else if ((g_touch == T_PENDING || g_touch == T_PAN) && g_rel && aim_ready() && !user_box_open()) {
+            float dx = x - g_touch_x, dy = y - g_touch_y;
+            g_touch = T_PINCH;                                /* a second finger on the map */
+            g_pinch_finger = f->fingerID;
+            g_pinch_x = x;
+            g_pinch_y = y;
+            g_pinch_d0 = SDL_max(SDL_sqrtf(dx * dx + dy * dy), 1.0f);
+            g_pinch_h0 = g_sdl_h;
+            g_pinch_mx = (g_touch_x + x) / 2.0f;
+            g_pinch_my = (g_touch_y + y) / 2.0f;
+        }
+        return;                                               /* (more fingers: nothing) */
+    }
+    if (g_touch == T_PINCH || g_touch == T_PINCH_END) {
+        int first = f->fingerID == g_touch_finger, second = g_touch == T_PINCH && f->fingerID == g_pinch_finger;
+        if (!first && !second) return;
+        if (f->type == SDL_EVENT_FINGER_MOTION) {
+            if (g_touch != T_PINCH) return;
+            if (first) { g_touch_x = x; g_touch_y = y; }
+            else { g_pinch_x = x; g_pinch_y = y; }
+            pinch_update();
+            return;
+        }
+        if (g_touch == T_PINCH) {                             /* one lifted: done when the other is */
+            if (first) g_touch_finger = g_pinch_finger;
+            g_touch = T_PINCH_END;
+        } else {
+            g_touch = T_NONE;
+        }
         return;
     }
     if (g_touch == T_NONE || f->fingerID != g_touch_finger) return;
@@ -1061,10 +1245,22 @@ static void touch_event(const SDL_TouchFingerEvent *f)
         }
         if (g_touch == T_PENDING) {
             if (SDL_fabsf(x - g_touch_x0) < slop && SDL_fabsf(y - g_touch_y0) < slop) return;
-            g_touch = T_LEFT;                                 /* a drag: press where it landed */
-            mouse_button(0, 1);
+            if (g_rel && aim_ready()) {
+                g_touch = T_PAN;                              /* a match: the camera, no click */
+            } else {
+                g_touch = T_LEFT;                             /* a drag: press where it landed */
+                mouse_button(0, 1);
+            }
         }
         /* In a match the map follows the finger (the camera goes the other way). */
+        if (g_touch == T_PAN) {
+            float vx, vy, vw, vh;
+            user_view_rect(&vx, &vy, &vw, &vh);
+            aim_pan((g_touch_x - x) * (float)g_sdl_w / vw, (g_touch_y - y) * (float)g_sdl_h / vh);
+            g_touch_x = x;
+            g_touch_y = y;
+            return;
+        }
         if (g_rel) relative_motion(g_touch_x - x, g_touch_y - y);
         touch_point(x, y);
         return;
@@ -1077,12 +1273,17 @@ static void touch_event(const SDL_TouchFingerEvent *f)
         g_touch = T_NONE;                                         /* (a dimmed line: nothing) */
         return;
     }
-    if (g_touch == T_PENDING) {                               /* a tap */
+    if (g_touch == T_PENDING && g_rel && aim_targeting()) {  /* a tap while aiming: there */
+        float vx, vy, vw, vh;
+        user_view_rect(&vx, &vy, &vw, &vh);
+        if (!aim_busy()) aim_tap((x - vx) * (float)g_sdl_w / vw, (y - vy) * (float)g_sdl_h / vh);
+    } else if (g_touch == T_PENDING) {                        /* a tap */
         mouse_button(0, 1);
         g_touch_up_b = 0;
         g_touch_up_at = SDL_GetTicks() + TOUCH_UP_MS;
-    } else {
-        mouse_button(g_touch == T_RIGHT ? 2 : 0, 0);
+    } else if (g_touch != T_PAN) {
+        if (g_touch == T_RIGHT) right_button(0);
+        else mouse_button(0, 0);
     }
     g_touch = T_NONE;
 }
@@ -1098,7 +1299,7 @@ void user_key(SDL_Scancode sc, int down)
     key_event(&e);
 }
 
-void user_mouse_button(int b, int down) { mouse_button(b, down); }
+void user_mouse_button(int b, int down) { if (b == 2) right_button(down); else mouse_button(b, down); }
 
 /* Time-driven steps (the hold turning into the right button, a tap's release);
  * the most ms until the next one. */
@@ -1144,10 +1345,24 @@ static uint32_t touch_tick(void)
             next = (uint32_t)(g_touch_up_at - now);
         }
     }
+    next = SDL_min(next, zoom_box_tick(now));
+    if (g_zoom_want) {                                       /* a pinch's resize, held back */
+        if (now >= g_zoom_at + ZOOM_STEP_MS) match_zoom_apply();
+        else next = SDL_min(next, (uint32_t)(g_zoom_at + ZOOM_STEP_MS - now));
+    }
+    if (aim_click_due()) {                                   /* a tap's aim is in: fire */
+        if (getenv("WA_TRACE_AIM")) port_log("[AIM] click at %d,%d\n", g_mouse_x, g_mouse_y);
+        mouse_button(0, 1);
+        g_touch_up_b = 0;
+        g_touch_up_at = now + TOUCH_UP_MS;
+        next = SDL_min(next, (uint32_t)TOUCH_UP_MS);
+    } else if (aim_busy()) {
+        next = SDL_min(next, 8u);                            /* waiting for WA's next frame */
+    }
     if (g_touch == T_PENDING) {
         if (now >= g_touch_t0 + TOUCH_HOLD_MS) {
             g_touch = T_RIGHT;
-            mouse_button(2, 1);
+            right_button(1);
         } else {
             next = SDL_min(next, (uint32_t)(g_touch_t0 + TOUCH_HOLD_MS - now));
         }

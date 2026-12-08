@@ -211,6 +211,7 @@ int touchpad_box_sub(int *rect)
 }
 
 int touchpad_box_open(void) { return g_box; }
+int touchpad_box_seen(void) { return g_cand_kind; }
 int touchpad_shown(void) { return g_shown; }
 
 /* ------------------------------------------------------------------ */

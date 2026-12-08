@@ -25,6 +25,7 @@ void touchpad_box_set(int kind, const int *rect, const int *sub);
 int touchpad_box_rect(int *rect);
 int touchpad_box_sub(int *rect);
 int touchpad_box_open(void);
+int touchpad_box_seen(void);             /* a box in this frame, still or not (TOUCH_BOX_*) */
 int touchpad_box_quads(TouchQuad *q, int max);
 int touchpad_box_hit(float x, float y, int *gx, int *gy);
 /* The glyph atlas: RGBA, premultiplied alpha. */

@@ -305,6 +305,10 @@ static void gles_fbo_bind(void)
     int w, h;
     user_client_size(&w, &h);
     if (w < 1 || h < 1) return;
+    /* A match seen closer (pinch zoom: message.c, aim.c): WA keeps drawing its whole frame,
+     * the view in its middle, for a smaller window. The buffer stays at the frame's size (WA's
+     * viewport) and the window shows its middle (gles_crop). */
+    if (g_vp[2] > w && g_vp[3] > h && aim_view_zoomed()) { w = g_vp[2]; h = g_vp[3]; }
     if (!g_fbo || w != g_fbo_w || h != g_fbo_h) {
         GLint prev_unit = g_unit;
         if (!g_fbo) p_glGenFramebuffers(1, &g_fbo);
@@ -328,6 +332,23 @@ static void gles_fbo_bind(void)
         g_fbo_h = h;
     }
     p_glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+}
+
+/* What of the buffer the window shows (top-down, buffer pixels): all of it, or the middle
+ * of a frame seen closer, as aim.c lays the view out. 1 if that is not all of it. */
+static int gles_crop(int *x, int *y, int *w, int *h)
+{
+    int cw, ch;
+    user_client_size(&cw, &ch);
+    *x = *y = 0;
+    *w = g_fbo_w;
+    *h = g_fbo_h;
+    if (cw < 1 || ch < 1 || cw >= g_fbo_w || ch >= g_fbo_h) return 0;
+    *x = (g_fbo_w - cw) / 2;
+    *y = (g_fbo_h - ch) / 2;
+    *w = cw;
+    *h = ch;
+    return 1;
 }
 
 /* Puts the texture WA addresses through target (1D or 2D) of the active unit
@@ -1213,6 +1234,9 @@ static int box_black(const uint8_t *p) { return p[0] < 12 && p[1] < 12 && p[2] <
 enum { BOX_STRIP = 32 };
 static uint8_t *g_box_buf;
 static int g_box_cap;
+static int g_box_ox, g_box_oy;          /* the part shown, in the buffer (GL rows, bottom-up) */
+#define BOX_READ(x, y, w, h) \
+    p_glReadPixels((x) + g_box_ox, (y) + g_box_oy, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf)
 
 /* In a strip of BOX_STRIP columns (g_box_buf, rows bottom-up), from column x0 towards x0 +
  * dir: the first long grey vertical line with black on its inner side (dir: towards the
@@ -1245,7 +1269,7 @@ static int strip_line(int h, int x0, int dir, int min_len, int max_gap, int *top
 static int row_end(int w, int h, int y, int x, int dir)
 {
     int last = x;
-    p_glReadPixels(0, h - 1 - y, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf);
+    BOX_READ(0, h - 1 - y, w, 1);
     for (; x >= 0 && x < w && SDL_abs(last - x) <= 40; x += dir)
         if (box_grey(g_box_buf + (size_t)x * 4)) last = x;
     return last;
@@ -1254,7 +1278,7 @@ static int row_end(int w, int h, int y, int x, int dir)
 static int find_panel(int w, int h, int *r)
 {
     int x, top, len, y;
-    p_glReadPixels(w - BOX_STRIP, 0, BOX_STRIP, h, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf);
+    BOX_READ(w - BOX_STRIP, 0, BOX_STRIP, h);
     x = strip_line(h, BOX_STRIP - 1, -1, 120, 40, &top, &len);
     if (x < 0) return 0;
     r[1] = top;
@@ -1268,7 +1292,7 @@ static int find_panel(int w, int h, int *r)
 static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
 {
     int x, top, len, y, xc, t = -1, b = -1;
-    p_glReadPixels(0, 0, BOX_STRIP, h, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf);
+    BOX_READ(0, 0, BOX_STRIP, h);
     x = strip_line(h, 0, 1, 40, 24, &top, &len);
     if (x < 0) return 0;
     r[0] = x;
@@ -1280,12 +1304,12 @@ static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
      * column just below it; its sides from its top line. */
     *sub_on = 0;
     xc = (r[0] + r[2]) / 2;
-    p_glReadPixels(xc, 0, 1, h, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf);
+    BOX_READ(xc, 0, 1, h);
     for (y = r[3] + 1; y < h && y <= r[3] + 64; y++)
         if (box_yellow(g_box_buf + (size_t)(h - 1 - y) * 4)) { if (t < 0) t = y; b = y; }
     if (t >= 0 && b - t >= 16) {
         int x0 = xc, x1 = xc;
-        p_glReadPixels(0, h - 1 - t, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, g_box_buf);
+        BOX_READ(0, h - 1 - t, w, 1);
         while (x0 > 0 && box_yellow(g_box_buf + (size_t)(x0 - 1) * 4)) x0--;
         while (x1 < w - 1 && box_yellow(g_box_buf + (size_t)(x1 + 1) * 4)) x1++;
         sub[0] = x0; sub[1] = t; sub[2] = x1; sub[3] = b;
@@ -1296,7 +1320,10 @@ static int find_menu(int w, int h, int *r, int *sub, int *sub_on)
 
 static void gles_find_box(void)
 {
-    int w = g_fbo_w, h = g_fbo_h, r[4], sub[4], sub_on = 0, kind = 0, need = SDL_max(BOX_STRIP * h, w) * 4;
+    int x, y, w, h, r[4], sub[4], sub_on = 0, kind = 0, need, zoomed = gles_crop(&x, &y, &w, &h);
+    g_box_ox = x;
+    g_box_oy = g_fbo_h - y - h;
+    need = SDL_max(BOX_STRIP * h, w) * 4;
     if (w <= 2 * BOX_STRIP || h <= 0 || !touchpad_shown()) { touchpad_box_set(0, NULL, NULL); return; }
     if (need > g_box_cap) {
         uint8_t *nb = (uint8_t *)realloc(g_box_buf, (size_t)need);
@@ -1307,6 +1334,10 @@ static void gles_find_box(void)
     p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
     if (find_panel(w, h, r)) kind = TOUCH_BOX_PANEL;
     else if (find_menu(w, h, r, sub, &sub_on)) kind = TOUCH_BOX_MENU;
+    if (kind && zoomed) {               /* a box comes up in the full view (message.c) */
+        user_zoom_box();
+        kind = 0;
+    }
     touchpad_box_set(kind, kind ? r : NULL, kind == TOUCH_BOX_MENU && sub_on ? sub : NULL);
     if (getenv("WA_TRACE_BOX")) {                      /* what each frame shows */
         static int last[6];
@@ -1387,8 +1418,8 @@ static void gles_present(SDL_Window *win)
 {
     static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     GVert q[4];
-    float vx, vy, vw, vh, x0, y0, x1, y1;
-    int pw, ph, ww, wh;
+    float vx, vy, vw, vh, x0, y0, x1, y1, s0, t0, s1, t1;
+    int pw, ph, ww, wh, cx, cy, cw, ch;
     if (!g_fbo) return;
     gles_init_programs();
     gles_find_box();                            /* WA's buffer is still the bound one */
@@ -1400,10 +1431,15 @@ static void gles_present(SDL_Window *win)
     x1 = (vx + vw) / (float)(ww > 0 ? ww : 1) * 2.0f - 1.0f;
     y1 = 1.0f - vy / (float)(wh > 0 ? wh : 1) * 2.0f;
     y0 = 1.0f - (vy + vh) / (float)(wh > 0 ? wh : 1) * 2.0f;
-    q[0].x = x0; q[0].y = y0; q[0].s = 0; q[0].t = 0;
-    q[1].x = x1; q[1].y = y0; q[1].s = 1; q[1].t = 0;
-    q[2].x = x0; q[2].y = y1; q[2].s = 0; q[2].t = 1;
-    q[3].x = x1; q[3].y = y1; q[3].s = 1; q[3].t = 1;
+    gles_crop(&cx, &cy, &cw, &ch);              /* the buffer is bottom-up */
+    s0 = (float)cx / (float)g_fbo_w;
+    s1 = (float)(cx + cw) / (float)g_fbo_w;
+    t0 = (float)(g_fbo_h - cy - ch) / (float)g_fbo_h;
+    t1 = (float)(g_fbo_h - cy) / (float)g_fbo_h;
+    q[0].x = x0; q[0].y = y0; q[0].s = s0; q[0].t = t0;
+    q[1].x = x1; q[1].y = y0; q[1].s = s1; q[1].t = t0;
+    q[2].x = x0; q[2].y = y1; q[2].s = s0; q[2].t = t1;
+    q[3].x = x1; q[3].y = y1; q[3].s = s1; q[3].t = t1;
     p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     p_glViewport(0, 0, pw, ph);
     p_glClearColor(0, 0, 0, 1);
