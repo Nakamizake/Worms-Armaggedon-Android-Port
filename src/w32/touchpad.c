@@ -26,7 +26,7 @@
 
 enum { G_LEFT, G_RIGHT, G_UP, G_DOWN, G_FIRE, G_JUMP, G_HIGH, G_WEAPONS, G_MENU, G_NEXT,
        G_STICK, G_KNOB, G_FUSE, G_D1, G_D2, G_D3, G_D4, G_D5, G_TO_DPAD, G_TO_STICK, G_KEYBOARD,
-       G_COUNT };
+       G_USE, G_LETGO, G_COUNT };
 
 #define CELL 128                              /* atlas cell, pixels */
 #define ATLAS_COLS 4
@@ -55,8 +55,8 @@ typedef struct {
 
 /* When a button is there (besides no box of WA's being up): always in a match; the fuse
  * button with a weapon that has a fuse, and its five seconds while it is open; the switch
- * between thumbstick and arrows while a worm flies the rope or the jet pack; the keyboard
- * in the frontend only. */
+ * between thumbstick and arrows while a worm is on the rope, bungee, parachute or jet pack;
+ * the keyboard in the frontend only. */
 enum { SHOW_MATCH, SHOW_FUSE, SHOW_DIGIT, SHOW_FLY, SHOW_FRONT };
 
 /* WA reads the keys and buttons once a frame: a tap shorter than a frame or two would
@@ -88,9 +88,13 @@ static SDL_FingerID g_stick_f;                /* the finger on the arrows (touch
 static int g_stick_on;
 static float g_stick_cx, g_stick_cy;          /* the middle its directions count from */
 static float g_knob_x, g_knob_y;              /* the finger, for the drawn stick */
-/* A worm on the ninja rope or the jet pack (aim.c): the arrows are drawn as a thumbstick
- * instead, a ring with a knob under the thumb, and its middle is where the thumb lands. The
- * keys are the same (the 8 directions below); rope and jet pack are steered with them. */
+/* A worm on the ninja rope, bungee, parachute or jet pack (aim.c): the arrows are drawn as a
+ * thumbstick instead, a ring with a knob under the thumb, and its middle is where the thumb
+ * lands. The keys are the same (the 8 directions below); those are steered with them.
+ * There WA's keys mean other things, and the two buttons show it: Space (fire) lets go of
+ * the rope or gets off, Enter (jump) uses the weapon taken meanwhile from the panel (a
+ * grenade, dynamite, a sheep... dropped from the rope; WA's update notes). The fuse stays
+ * at hand for those. */
 static int g_fly;
 /* The player's choice for those moments (the switch beside the arrows, kept in the port's
  * settings): the thumbstick (1, the default) or the arrows as always. */
@@ -117,8 +121,8 @@ static int visible(const Button *b)
     if (g_box || (b->dpad && stick_mode())) return 0;
     switch (b->show) {
     case SHOW_FRONT: return 0;
-    case SHOW_FUSE: return fuse_weapon(g_weapon) && !g_fly;
-    case SHOW_DIGIT: return g_fuse_open && fuse_weapon(g_weapon) && !g_fly;
+    case SHOW_FUSE: return fuse_weapon(g_weapon);
+    case SHOW_DIGIT: return g_fuse_open && fuse_weapon(g_weapon);
     case SHOW_FLY: return g_fly;
     }
     return 1;
@@ -369,6 +373,14 @@ static int glyph_mark(int g, float x, float y)
             for (i = -2; i <= 2; i++)
                 if (SDL_fabsf(x - 0.19f * i) < 0.065f && SDL_fabsf(y - (-0.15f + 0.15f * j)) < 0.05f) return 1;
         return SDL_fabsf(x) < 0.25f && SDL_fabsf(y - 0.16f) < 0.045f;
+    case G_USE: {                             /* a bomb with a lit fuse: use the weapon (Enter) */
+        float bx = x + 0.1f, by = y - 0.14f;
+        return bx * bx + by * by < 0.34f * 0.34f || near_seg(x, y, 0.1f, -0.16f, 0.26f, -0.4f, 0.06f) ||
+               near_seg(x, y, 0.32f, -0.58f, 0.44f, -0.46f, 0.04f) || near_seg(x, y, 0.32f, -0.46f, 0.44f, -0.58f, 0.04f);
+    }
+    case G_LETGO:                             /* a bar and an arrow down from it: let go (Space) */
+        return near_seg(x, y, -0.42f, -0.46f, 0.42f, -0.46f, t) || near_seg(x, y, 0, -0.2f, 0, 0.26f, t) ||
+               in_tri(x, y, 0, 0.56f, -0.26f, 0.2f, 0.26f, 0.2f);
     case G_NEXT:                              /* two chevrons forward */
         return near_seg(x, y, -0.42f, -0.36f, -0.06f, 0, t) || near_seg(x, y, -0.06f, 0, -0.42f, 0.36f, t) ||
                near_seg(x, y, 0.06f, -0.36f, 0.42f, 0, t) || near_seg(x, y, 0.42f, 0, 0.06f, 0.36f, t);
@@ -496,7 +508,7 @@ int touchpad_update(float ww, float wh)
     g_box = shown ? g_found : 0;
     g_fly = shown && aim_worm_flying();
     g_weapon = shown ? aim_weapon() : 0;
-    if (!fuse_weapon(g_weapon) || g_fly) g_fuse_open = 0;
+    if (!fuse_weapon(g_weapon)) g_fuse_open = 0;
     if (!g_fly_loaded) {
         uint32_t v = 1, size = 4, type = 0;
         g_fly_loaded = 1;
@@ -641,6 +653,8 @@ int touchpad_quads(TouchQuad *q, int max)
         int g = g_btn[i].glyph;
         if (!visible(&g_btn[i])) continue;
         if (g_btn[i].show == SHOW_FLY) g = g_fly_stick ? G_TO_DPAD : G_TO_STICK;   /* what a tap gives */
+        if (g_fly && g == G_FIRE) g = G_LETGO;
+        if (g_fly && g == G_JUMP) g = G_USE;
         centre(&g_btn[i], &cx, &cy, &r);
         if (g_btn[i].show == SHOW_FRONT && user_keyboard_shown()) { glyph_quad(&q[n++], g, cx, cy, r, 0.9f); continue; }
         glyph_quad(&q[n++], g, cx, cy, r, g_btn[i].down ? 0.9f : 0.5f);

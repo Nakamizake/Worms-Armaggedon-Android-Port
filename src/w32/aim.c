@@ -110,22 +110,34 @@ static void hk_mouse_get(void)
 /* The worms of a match (WA 3.8.1's worm task: its own heap block of WORM_SIZE bytes, WORM_VT
  * first), found by a scan of the heap now and then (aim_worm_flying). A worm's state, +0x44:
  * 0x65 waiting, 0x67 its turn, 0x78 on the jet pack, 0x7B on the ninja rope (read from
- * memory snapshots of those moments). Only read, never written: nothing reaches the game. */
+ * memory while doing those, WA_TRACE_WORM), 0x7C on the bungee and 0x7D under the parachute
+ * (from WA's code: it tests 0x7C beside the rope and 0x7D beside the jet pack, where the
+ * update notes give the rope and bungee, and the jet pack and parachute, the same rules).
+ * Only read, never written: nothing reaches the game. */
 #define WORM_VT      0x006644C8u
 #define WORM_SIZE    0x41Cu
 #define WORM_STATE   0x44u
+#define WS_WAITING   0x65u
+#define WS_TURN      0x67u
 #define WS_JETPACK   0x78u
 #define WS_ROPE      0x7Bu
+#define WS_BUNGEE    0x7Cu
+#define WS_PARACHUTE 0x7Du
 #define WORMS_MAX    64
 #define WORMS_SCAN_MS 2000
 static uint32_t g_worms[WORMS_MAX];
 static int g_nworms;
 static uint64_t g_worms_at;
+/* A turn begins when a waiting worm gets its turn (0x65 -> 0x67) and it is not the worm that
+ * had the last one: the worm on its turn passes through 0x65 too, when it lets go of the rope
+ * (0x7B -> 0x65 -> 0x67, emulator test 2026-12-08). Counted for aim_weapon. */
+static uint32_t g_prev_worm[WORMS_MAX], g_prev_state[WORMS_MAX], g_turn_worm;
+static unsigned g_turns;
 
 int aim_worm_flying(void)
 {
     uint64_t now = SDL_GetTicks();
-    int i, stale = 0;
+    int i, stale = 0, flying = 0;
     if (!aim_ready()) { g_nworms = 0; return 0; }
     if (!g_worms_at || now - g_worms_at >= WORMS_SCAN_MS) {
         g_nworms = guest_heap_find(WORM_VT, WORM_SIZE, g_worms, WORMS_MAX);
@@ -136,19 +148,51 @@ int aim_worm_flying(void)
             last = g_nworms;
         }
     }
+    if (getenv("WA_TRACE_WORM")) {
+        /* Tests: each worm's state changes, and the dwords of its block that change now and
+         * then (an offset that changed 12 times is no longer logged: positions, timers). */
+        static uint32_t last[WORMS_MAX][WORM_SIZE / 4], seen[WORMS_MAX];
+        static uint8_t count[WORM_SIZE / 4];
+        for (i = 0; i < g_nworms; i++) {
+            uint32_t w = g_worms[i], k;
+            if (MEM32(w) != WORM_VT) continue;
+            for (k = 1; k < WORM_SIZE / 4; k++) {
+                uint32_t v = MEM32(w + 4 * k);
+                if (seen[i] == w && v != last[i][k]) {
+                    if (k == WORM_STATE / 4)
+                        port_log("[WORM] %d state %X -> %X\n", i, last[i][k], v);
+                    else if (count[k] < 12 && ++count[k])
+                        port_log("[WORM] %d +%X %X -> %X\n", i, 4 * k, last[i][k], v);
+                }
+                last[i][k] = v;
+            }
+            seen[i] = w;
+        }
+    }
     for (i = 0; i < g_nworms; i++) {
         uint32_t w = g_worms[i], s;
         if (MEM32(w) != WORM_VT) { stale = 1; continue; }             /* gone (freed) */
         s = MEM32(w + WORM_STATE);
-        if (s == WS_ROPE || s == WS_JETPACK) return 1;
+        if (g_prev_worm[i] == w && g_prev_state[i] == WS_WAITING && s == WS_TURN && w != g_turn_worm) {
+            g_turn_worm = w;
+            g_turns++;
+        }
+        g_prev_worm[i] = w;
+        g_prev_state[i] = s;
+        if (s == WS_ROPE || s == WS_JETPACK || s == WS_BUNGEE || s == WS_PARACHUTE) flying = 1;
     }
     if (stale) g_worms_at = 0;
-    return 0;
+    return flying;
 }
 
 /* The weapon in hand: DDGame +0x548 points to a block (0x208 bytes) whose +0x1BC is the
- * weapon WA's panel last gave (1 bazooka, 6 grenade, 7 cluster bomb...: memory snapshots of
- * those choices). 0 if unknown. Only read. */
+ * weapon WA's panel last gave (1 bazooka, 6 grenade, 7 cluster bomb, 0x25 ninja rope, 0x3E jet
+ * pack...: memory snapshots of those choices). The panel sets it to 0 as it opens, then to the
+ * weapon taken. It is not the worm's weapon, though: the next turn begins with another one in
+ * hand and the field unchanged (a grenade's fuse button stayed into the next turn, with the
+ * bazooka: phone test, 2026-12-08). So it counts from a change of it (a weapon taken) until the
+ * next turn begins (aim_worm_flying, which touchpad_update calls first). 0 if unknown. Only
+ * read. */
 #define DD_WEAPONS     0x548u
 #define WEAPONS_SIZE   0x208u
 #define WEAPON_SEL     0x1BCu
@@ -167,7 +211,15 @@ int aim_weapon(void)
         }
         at = w;
     }
-    return (int)MEM32(w + WEAPON_SEL);
+    {
+        static uint32_t at, sel_last, turns_seen;
+        static int taken;
+        uint32_t sel = MEM32(w + WEAPON_SEL);
+        if (at != w) { at = w; sel_last = sel; turns_seen = g_turns; taken = 0; }   /* a new match */
+        if (turns_seen != g_turns) { turns_seen = g_turns; taken = 0; }
+        if (sel != sel_last) { sel_last = sel; taken = sel != 0; }
+        return taken ? (int)sel : 0;
+    }
 }
 
 void aim_install(void)

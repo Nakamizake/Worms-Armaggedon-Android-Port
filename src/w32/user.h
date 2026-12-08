@@ -215,7 +215,7 @@ int aim_view_max(int *w, int *h);       /* the match's frame: the largest view *
 void aim_view_size(int w, int h);       /* WA lays out its view and HUD for w x h */
 int aim_view_zoomed(void);              /* a view smaller than the frame is on */
 void aim_match_end(void);               /* out of a match: no camera, no closer view */
-int aim_worm_flying(void);               /* a worm on the ninja rope or the jet pack */
+int aim_worm_flying(void);               /* a worm on the rope, bungee, parachute or jet pack */
 int aim_weapon(void);                    /* the weapon in hand (WA's number), 0 if unknown */
 void user_zoom_box(void);               /* opengl.c: a box of WA's is up in a closer view */
 void user_restore_later(uint32_t hwnd);                                     /* a box of WA's is up in a match (TOUCH_BOX_*) */

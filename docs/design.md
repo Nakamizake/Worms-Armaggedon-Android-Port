@@ -529,3 +529,25 @@ SDLActivity Java classes.
   ISteamFriends slot 0"). With no player name saved, WA asks Steam for the persona name
   (`GetPersonaName`, its only ISteamFriends call, at 0x4A8B5C); our stub now answers NULL and WA
   falls back to "Player", as without Steam. Earlier tests always had a name saved.
+- Phone vs PC (2026-12-08): a 28-minute LAN game, phone (1.0.1, arm64) hosting, PC (Steam
+  WA.exe) joining, 4 teams: both replays give the same `/getlog` except the local-player marks
+  and the order in which the two players acknowledged the end of the round
+  (`local/replays/pvp1`). `tools/port_getlogs.sh` now waits 30 s of a still log, not 3 s: long
+  replays write the header first and the rest only at the end.
+- 1.0.2, from that game:
+  - Rope, bungee, parachute, jet pack: WA's keys mean other things there (its update notes):
+    Space lets go / gets off, Enter uses the weapon taken from the panel meanwhile. The fire
+    button now shows "let go" and the jump button "use weapon" (a bomb) while the thumbstick
+    is up, and the fuse button stays available. `aim_worm_flying` also counts the bungee
+    (0x7C) and the parachute (0x7D): never measured, read from WA's code, which tests 0x7C
+    beside the rope and 0x7D beside the jet pack; neither value came up in hours of other
+    play (`WA_TRACE_WORM=1` logs every state change and a few other worm fields).
+  - The fuse button stayed into the next turn (with the bazooka in hand): DDGame+0x548 +0x1BC
+    is the weapon the panel last gave, not the worm's. It now counts only from a change of that
+    field (the panel sets 0 as it opens, then the weapon) until another worm gets its turn
+    (0x65 -> 0x67 of a worm other than the last one: the worm on its turn also passes 0x65 ->
+    0x67 when it lets go of the rope). Emulator: grenade taken, thrown; next turn the bazooka
+    and no fuse button.
+  - Not seen working yet: Enter dropping a weapon from the rope or jet pack. Two emulator
+    tries did nothing (the worm had landed, or hung touching the ground); the phone test
+    decides.

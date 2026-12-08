@@ -17,7 +17,7 @@
 # game folder on the first start (android/java/.../SetupActivity.java). Signed with the same
 # local key as the test builds, so it installs over them (keep local/apk/debug.keystore:
 # later releases need it).
-VERSION=1.0.1
+VERSION=1.0.2
 set -e
 if [ -n "$WA_RELEASE" ] && [ -n "$WA_BUNDLE_GAME" ]; then
     echo "apk.sh: WA_RELEASE and WA_BUNDLE_GAME do not go together (a release never holds the game)" >&2

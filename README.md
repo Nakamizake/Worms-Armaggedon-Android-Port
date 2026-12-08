@@ -70,8 +70,11 @@ Your teams and their stats (the folder's `User` folder) come along with the copy
 - Drag on the map: move the camera. Pinch: zoom in and out (the zoom lasts the match).
 - Weapons that need a target (air strike, teleport, girder...): tap the spot.
 - Grenade, cluster bomb, banana bomb: a stopwatch button sets the fuse (1-5 s).
-- Ninja rope and jet pack: an analog stick appears; a small button above it switches between
-  the stick and the four arrows.
+- Ninja rope, bungee, parachute and jet pack: an analog stick appears; a small button above it
+  switches between the stick and the four arrows. Fire turns into **let go** (an arrow down
+  from a bar: off the rope, off the jet pack) and jump into **use weapon** (a bomb): take a
+  weapon from the panel while hanging or flying (dynamite, a grenade, a sheep...) and tap the
+  bomb to drop it without letting go. The fuse button stays there too.
 
 ## Playing with PC players
 
@@ -81,10 +84,10 @@ Both sides must run Worms Armageddon 3.8.1, without mods that change the game.
 - **LAN**: phone and PC on the same Wi-Fi, then **Network** > **LAN** on both.
 - **Online**: **Network** > **WormNET**, as on the PC.
 
-How far this is checked: the port's PC build plays full LAN games against the original
-`WA.exe` (same replay logs on both sides) and joined a 7-player WormNET game. The phone build is
-the same code compiled for ARM64, but a full phone-vs-PC game has not been confirmed yet: if a
-game goes out of sync, please open an issue with both players' replays.
+How far this is checked: a full LAN game between a phone (this APK) and a PC (Steam
+`WA.exe`), 4 teams and 28 minutes, gave the same replay log on both sides; the port's PC build
+also plays full LAN games against the original and joined a 7-player WormNET game. If a game
+ever goes out of sync, please open an issue with both players' replays.
 
 ## Known limits
 

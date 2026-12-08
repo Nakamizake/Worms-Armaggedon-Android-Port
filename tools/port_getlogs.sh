@@ -29,7 +29,7 @@ for r in "$SRC"/*.WAgame; do
         if [ -f "$log" ]; then
             size=$(stat -c %s "$log")
             if [ "$size" = "$last" ]; then same=$((same + 1)); else same=0; fi
-            if [ "$same" -ge 6 ]; then kill "$BPID" 2>/dev/null; wait "$BPID" 2>/dev/null; status="done (stopped)"; break; fi
+            if [ "$same" -ge 60 ]; then kill "$BPID" 2>/dev/null; wait "$BPID" 2>/dev/null; status="done (stopped)"; break; fi
             last=$size
         fi
         sleep 0.5
