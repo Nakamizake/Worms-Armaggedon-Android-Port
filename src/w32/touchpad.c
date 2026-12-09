@@ -278,6 +278,42 @@ int touchpad_box_sub(int *rect)
     return g_found == TOUCH_BOX_MENU && g_bsub_on;
 }
 
+/* The text box typed in, drawn large over the top of the screen while the on-screen keyboard
+ * is up in the frontend (the keyboard hides the lower half, WA's chat lines among it): a dark
+ * band, then the box's own pixels, at most 3 times the frontend's own scale and within its
+ * picture's width. A box already in the top 40% of the screen is left where it is. */
+int touchpad_text_quads(TouchQuad *q, int max)
+{
+    int r[4];
+    float vx, vy, vw, vh, vs, bw, bh, sc, x0, y0, pad;
+    if (!g_front || max < 2 || g_gw <= 0 || g_gh <= 0 || !user_keyboard_shown() || !user_text_box(r)) return 0;
+    user_view_rect(&vx, &vy, &vw, &vh);
+    vs = vw / (float)g_gw;
+    if (vy + (float)(r[3] + 1) * vs < g_wh * 0.4f) return 0;
+    r[0] = SDL_max(r[0] - 2, 0);                         /* a little of what is around it */
+    r[1] = SDL_max(r[1] - 2, 0);
+    r[2] = SDL_min(r[2] + 2, g_gw - 1);
+    r[3] = SDL_min(r[3] + 2, g_gh - 1);
+    bw = (float)(r[2] - r[0] + 1);
+    bh = (float)(r[3] - r[1] + 1);
+    sc = SDL_min(SDL_min(vw * 0.96f / bw, g_wh * 0.22f / bh), vs * 3.0f);
+    pad = g_wh * 0.02f;
+    x0 = (g_ww - bw * sc) * 0.5f;
+    y0 = pad * 2.0f;
+    q[0].x = x0 - pad; q[0].y = y0 - pad; q[0].w = bw * sc + pad * 2.0f; q[0].h = bh * sc + pad * 2.0f;
+    q[0].u0 = q[0].v0 = 0; q[0].u1 = q[0].v1 = 1;
+    q[0].alpha = 0.85f;
+    q[0].solid = 1;
+    q[1].x = x0; q[1].y = y0; q[1].w = bw * sc; q[1].h = bh * sc;
+    q[1].u0 = (float)r[0] / (float)g_gw;                 /* WA's frame: bottom-up texture */
+    q[1].u1 = (float)(r[2] + 1) / (float)g_gw;
+    q[1].v0 = 1.0f - (float)r[1] / (float)g_gh;
+    q[1].v1 = 1.0f - (float)(r[3] + 1) / (float)g_gh;
+    q[1].alpha = 1.0f;
+    q[1].solid = 0;
+    return 2;
+}
+
 int touchpad_box_open(void) { return g_box; }
 int touchpad_box_seen(void) { return g_cand_kind; }
 int touchpad_box_dim(void) { return g_shown && (g_box || g_dim); }

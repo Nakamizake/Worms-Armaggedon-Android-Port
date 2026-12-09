@@ -254,6 +254,8 @@ static uint32_t next_timer_ms(uint32_t tid, uint32_t cap)
 
 uint32_t g_focus, g_active, g_capture;
 static int g_app_active;
+static int g_kb_auto;
+static int text_edit(uint32_t h);
 
 uint32_t set_focus(uint32_t h)
 {
@@ -270,6 +272,7 @@ uint32_t set_focus(uint32_t h)
     g_focus = h;
     if (old && wnd_get(old)) send_message(old, WM_KILLFOCUS, h, 0);
     if (h && g_focus == h && wnd_get(h)) send_message(h, WM_SETFOCUS, old, 0);
+    if (g_kb_auto && h && g_focus == h && !text_edit(h)) user_keyboard_hide();   /* left the text boxes */
     return old;
 }
 
@@ -752,7 +755,34 @@ int user_box_open(void) { return g_rel ? touchpad_box_open() : 0; }
  * (WM_KEYDOWN/WM_KEYUP and WM_CHAR, text_event). No suggestions or autocorrection: those
  * retype whole words, and a secret code is not a word. Android's back key may hide the
  * keyboard on its own, so whether it shows is asked each time, not remembered.
+ *
+ * A tap on a text box (an Edit that takes typing) opens it too (mouse_button), and it closes
+ * again when the focus leaves the text boxes (set_focus); one opened by the button stays.
+ * While it is up, the box typed in is drawn large above it (touchpad_text_quads): the
+ * keyboard covers the lower half of the screen, where WA's chat lines are.
  */
+static int text_edit(uint32_t h)
+{
+    Wnd *w = wnd_get(h);
+    return w && w->cls && !SDL_strcasecmp(w->cls->name, "Edit") && !(w->style & 0x08000800u)   /* disabled, read-only */
+        && wnd_is_visible(h);
+}
+
+int user_text_box(int *r)
+{
+    Wnd *w, *top;
+    int sx, sy, ox, oy;
+    if (!text_edit(g_focus) || !(w = wnd_get(g_focus)) || !(top = wnd_get(g_sdl_hwnd))) return 0;
+    if (wnd_top_level(g_focus) != g_sdl_hwnd) return 0;
+    wnd_screen_origin(w, &sx, &sy);
+    wnd_client_origin(top, &ox, &oy);
+    r[0] = SDL_max(sx - ox, 0);
+    r[1] = SDL_max(sy - oy, 0);
+    r[2] = SDL_min(sx - ox + w->w - 1, g_sdl_w - 1);
+    r[3] = SDL_min(sy - oy + w->h - 1, g_sdl_h - 1);
+    return r[2] > r[0] && r[3] > r[1];
+}
+
 int user_keyboard_shown(void)
 {
     return g_sdl_win && SDL_TextInputActive(g_sdl_win) && SDL_ScreenKeyboardShown(g_sdl_win);
@@ -763,24 +793,33 @@ void user_keyboard_hide(void)
 #ifndef __ANDROID__
     return;                                             /* a PC keeps text input on (user_sdl_window) */
 #endif
+    g_kb_auto = 0;
     if (g_sdl_win && SDL_TextInputActive(g_sdl_win)) SDL_StopTextInput(g_sdl_win);
 }
 
-void user_keyboard_toggle(void)
+static void keyboard_open(int from_box)
 {
     SDL_PropertiesID props;
 #ifndef __ANDROID__
+    (void)from_box;
     return;
 #endif
     if (!g_sdl_win) return;
-    if (user_keyboard_shown()) { SDL_StopTextInput(g_sdl_win); return; }
+    if (user_keyboard_shown()) { if (!from_box) g_kb_auto = 0; return; }
     user_keyboard_hide();                               /* hidden by the back key: start again */
+    g_kb_auto = from_box;
     props = SDL_CreateProperties();
     SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT);
     SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
     SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
     SDL_StartTextInputWithProperties(g_sdl_win, props);
     SDL_DestroyProperties(props);
+}
+
+void user_keyboard_toggle(void)
+{
+    if (user_keyboard_shown()) user_keyboard_hide();
+    else keyboard_open(0);
 }
 
 /* WA's "minimise" on Android (window.c): the window stays up, WA loses the focus as if it
@@ -981,6 +1020,7 @@ static void mouse_button(int b, int down)
             if (r != 3 && r != 4) set_active(top);         /* not MA_NOACTIVATE(ANDEAT) */
         }
         if (!(t = wnd_get(target))) return;
+        if (b == 0 && text_edit(target)) keyboard_open(1);   /* a tap on a text box */
         if ((t->cls->style & 8u) && g_last_down[b].hwnd == target && now - g_last_down[b].t < 500 &&
             SDL_abs(g_last_down[b].x - g_mouse_x) <= 4 && SDL_abs(g_last_down[b].y - g_mouse_y) <= 4) {
             msg += 2;                                       /* xBUTTONDBLCLK */

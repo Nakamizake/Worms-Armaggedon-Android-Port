@@ -1466,13 +1466,14 @@ static void pad_quad(GVert *q, const TouchQuad *t, int ww, int wh)
 
 static void gles_draw_pad(int ww, int wh)
 {
-    TouchQuad tq[24], pq[3];
+    TouchQuad tq[24], pq[3], xq[2];
     GVert q[4];
-    int i, n, np;
+    int i, n, np, nx;
     touchpad_update((float)ww, (float)wh);      /* every frame: it also hides them */
     n = touchpad_quads(tq, 24);
     np = touchpad_box_quads(pq, 3);             /* gles_find_box ran on this frame */
-    if ((n <= 0 && np <= 0 && !touchpad_box_dim()) || ww <= 0 || wh <= 0) return;
+    nx = touchpad_text_quads(xq, 2);            /* the text box typed in, above the keyboard */
+    if ((n <= 0 && np <= 0 && nx <= 0 && !touchpad_box_dim()) || ww <= 0 || wh <= 0) return;
     p_glEnable(GL_BLEND);
     p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].x);
     p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(GVert), &q[0].s);
@@ -1488,6 +1489,17 @@ static void gles_draw_pad(int ww, int wh)
             if (t->solid) p_glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
             else p_glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             pad_quad(q, t, ww, wh);
+        }
+        p_glUniform1f(g_fallback_tex_on, 1.0f);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+    if (nx > 0) {                               /* a dark band, then the box's pixels, sharp */
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        for (i = 0; i < nx; i++) {
+            p_glUniform1f(g_fallback_tex_on, xq[i].solid ? 0.0f : 1.0f);
+            if (xq[i].solid) p_glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+            else p_glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            pad_quad(q, &xq[i], ww, wh);
         }
         p_glUniform1f(g_fallback_tex_on, 1.0f);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

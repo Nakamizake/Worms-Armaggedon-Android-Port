@@ -551,3 +551,16 @@ SDLActivity Java classes.
   - Enter dropping a weapon from the rope or jet pack: two emulator tries did nothing (the
     worm had landed, or hung touching the ground); the user's phone test (2026-12-08)
     confirmed both new flight buttons work.
+- 1.0.3, a friend's test: typing was hard. A text box did not open the keyboard, and the
+  keyboard covered the lower half of the screen, the chat lines with it.
+  - A tap (left button down) on an Edit that takes typing (not disabled or read-only, visible)
+    opens the keyboard (`message.c`, `keyboard_open`); it closes again when the focus goes to
+    a window that is not such an Edit (`set_focus`; focus 0 alone does not close it). One
+    opened by the keyboard button stays until closed.
+  - While the keyboard is up in the frontend, the focused Edit (`user_text_box`, its rect in
+    the 640x480 client, 2 pixels around it) is drawn again at the top of the screen
+    (`touchpad_text_quads`): a dark band, then the frame's own pixels, unfiltered, within the
+    picture's width, at most 22% of the screen height and 3 times the frontend's scale. A box
+    already in the top 40% of the screen is left alone.
+  - Not run on the emulator (the PC was busy and short of memory; the AVD was removed in the
+    clean-up): the phone test decides.

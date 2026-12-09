@@ -204,6 +204,9 @@ int user_box_open(void);
 int user_keyboard_shown(void);           /* the on-screen keyboard (Android) is up */
 void user_keyboard_toggle(void);
 void user_keyboard_hide(void);
+/* The text box typed in: the focused Edit, not read-only, as client pixels x0, y0, x1, y1
+ * (inclusive) of the SDL window's guest. 0 if none. */
+int user_text_box(int *r);
 /* aim.c: WA's mouse reader, for touch in a match */
 int aim_ready(void);                    /* hooked, and a match's camera seen */
 int aim_targeting(void);                /* a weapon's cursor is reading the mouse */

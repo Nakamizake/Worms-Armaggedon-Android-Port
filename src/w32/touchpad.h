@@ -29,5 +29,8 @@ int touchpad_box_seen(void);             /* a box in this frame, still or not (T
 int touchpad_box_dim(void);              /* the game is drawn dimmed: a box up or on its way */
 int touchpad_box_quads(TouchQuad *q, int max);
 int touchpad_box_hit(float x, float y, int *gx, int *gy);
+/* The text box typed in, large above the on-screen keyboard (frontend): 2 quads or 0, the
+ * second with UVs in WA's frame texture. */
+int touchpad_text_quads(TouchQuad *q, int max);
 /* The glyph atlas: RGBA, premultiplied alpha. */
 const uint8_t *touchpad_atlas(int *w, int *h);

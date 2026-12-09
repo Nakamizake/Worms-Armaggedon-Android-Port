@@ -58,8 +58,10 @@ Your teams and their stats (the folder's `User` folder) come along with the copy
 - Tap: click. Drag: drag.
 - Hold still, then drag: scroll bars and lists. Hold still and lift: right click (map editor,
   team list).
-- Keyboard button (top right, in the black bar): opens and closes Android's keyboard. Tap it
-  again, or press Back, to close it.
+- Tap a text box (names, chat) and Android's keyboard opens; the box you type in shows large
+  at the top of the screen while the keyboard covers the bottom.
+- Keyboard button (top right, in the black bar): opens and closes Android's keyboard, also
+  where there is no text box (the game's secret codes). Tap it again, or press Back, to close it.
 
 **In a match**
 - Arrows (left side): walk and aim; slide your thumb for diagonals.
