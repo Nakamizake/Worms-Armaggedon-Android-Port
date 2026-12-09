@@ -548,6 +548,6 @@ SDLActivity Java classes.
     (0x65 -> 0x67 of a worm other than the last one: the worm on its turn also passes 0x65 ->
     0x67 when it lets go of the rope). Emulator: grenade taken, thrown; next turn the bazooka
     and no fuse button.
-  - Not seen working yet: Enter dropping a weapon from the rope or jet pack. Two emulator
-    tries did nothing (the worm had landed, or hung touching the ground); the phone test
-    decides.
+  - Enter dropping a weapon from the rope or jet pack: two emulator tries did nothing (the
+    worm had landed, or hung touching the ground); the user's phone test (2026-12-08)
+    confirmed both new flight buttons work.
