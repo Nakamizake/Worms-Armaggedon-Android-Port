@@ -563,4 +563,4 @@ SDLActivity Java classes.
     picture's width, at most 22% of the screen height and 3 times the frontend's scale. A box
     already in the top 40% of the screen is left alone.
   - Not run on the emulator (the PC was busy and short of memory; the AVD was removed in the
-    clean-up): the phone test decides.
+    clean-up); the user's phone test (2026-12-09) confirmed it works.
